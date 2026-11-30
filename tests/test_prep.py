@@ -126,47 +126,61 @@ def test_extract_and_simplify_pdf_visual_detection_with_fitz(tmp_path: Path) -> 
     except pytest.skip.Exception:
         fitz = pytest.importorskip("fitz")
 
-    pdf_path = tmp_path / "sample_spec.pdf"
+    pdf_path = tmp_path / "deck.pdf"
     out_dir = tmp_path / "rendered"
+
+    logo_pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 80, 80), 0)
+    logo_pix.clear_with(120)
+    content_pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 120, 90), 0)
+    content_pix.clear_with(210)
 
     doc = fitz.open()
     try:
-        # Page 1: plain black text only (should not emit a rendered PNG)
-        p1 = doc.new_page()
-        p1.insert_text((72, 72), "Page 1   Plain    Black Text", color=(0, 0, 0))
+        for i in range(5):
+            pg = doc.new_page(width=720, height=540)
+            # Recurring master-slide chrome: full-page backdrop, header rule, repeated logo, theme-blue title
+            pg.draw_rect(fitz.Rect(0, 0, 720, 540), fill=(1, 1, 1))
+            pg.draw_line((12, 84), (696, 84), color=(0.25, 0.27, 0.55), width=1.0)
+            pg.insert_image(fitz.Rect(14, 4, 90, 80), pixmap=logo_pix)
+            pg.insert_text((100, 50), f"Course Title {i + 1}", color=(0.25, 0.27, 0.55))
 
-        # Page 2: vector rectangle (should trigger vector_graphics)
-        p2 = doc.new_page()
-        p2.insert_text((72, 72), "Page 2 Architecture Diagram", color=(0, 0, 0))
-        p2.draw_rect(fitz.Rect(72, 100, 220, 180), color=(0, 0, 0), width=1.5)
-
-        # Page 3: red emphasis text (should trigger colored_text)
-        p3 = doc.new_page()
-        p3.insert_text((72, 72), "CRITICAL: Active-low reset!", color=(1, 0, 0))
-
-        # Page 4: embedded raster image (should trigger images)
-        p4 = doc.new_page()
-        p4.insert_text((72, 72), "Page 4 Waveform Image", color=(0, 0, 0))
-        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 16, 16), 0)
-        pix.clear_with(200)
-        p4.insert_image(fitz.Rect(72, 100, 120, 148), pixmap=pix)
+        # Page 1: plain black text only (should not emit PNG)
+        doc[0].insert_text((72, 160), "Page 1   Plain    Black Text", color=(0, 0, 0))
+        # Page 2: red emphasis text only (should be inlined as Emphasis Text, not rendered to PNG)
+        doc[1].insert_text((72, 160), "CRITICAL: Active-low reset!", color=(1, 0, 0))
+        # Page 3: substantive vector diagram (3 area shapes -> should emit PNG)
+        doc[2].insert_text((72, 120), "Page 3 FSM Diagram", color=(0, 0, 0))
+        doc[2].draw_rect(fitz.Rect(72, 180, 180, 240), color=(0, 0, 0), width=1.5)
+        doc[2].draw_rect(fitz.Rect(220, 180, 340, 240), color=(0, 0, 0), width=1.5)
+        doc[2].draw_rect(fitz.Rect(380, 180, 500, 240), color=(0, 0, 0), width=1.5)
+        # Page 4: unique content raster image (should emit PNG)
+        doc[3].insert_text((72, 120), "Page 4 Waveform Image", color=(0, 0, 0))
+        doc[3].insert_image(fitz.Rect(100, 180, 420, 380), pixmap=content_pix)
+        # Page 5: single decorative box below diagram threshold (should not emit PNG)
+        doc[4].insert_text((72, 120), "Code snippet box", color=(0, 0, 0))
+        doc[4].draw_rect(fitz.Rect(80, 200, 560, 280), color=(0.25, 0.27, 0.55), width=1.0)
 
         doc.save(str(pdf_path))
     finally:
         doc.close()
 
     extracted = prep.extract_and_simplify_pdf(pdf_path, output_dir=out_dir, render_dpi=72)
+    pngs = sorted(p.name for p in out_dir.glob("*.png"))
 
-    # Whitespace compression check
+    # Whitespace compression and master chrome filtering
     assert "Page 1 Plain Black Text" in extracted
-    assert not (out_dir / "_spec_page_1.png").exists()
+    assert pngs == ["_spec_page_3.png", "_spec_page_4.png"]
 
-    # Vector graphics, colored text, and raster image pages must be detected and rendered
+    # Non-theme red text is inlined without triggering PNG; theme title is excluded
+    assert '[Emphasis Text: "CRITICAL: Active-low reset!"]' in extracted
+    assert "Course Title" not in extracted.split("[Emphasis Text:")[1].splitlines()[0]
     assert "vector_graphics" in extracted
-    assert (out_dir / "_spec_page_2.png").is_file()
-
-    assert "colored_text" in extracted
-    assert (out_dir / "_spec_page_3.png").is_file()
-
     assert "images" in extracted
-    assert (out_dir / "_spec_page_4.png").is_file()
+
+    # Budget capping check
+    out_dir_cap = tmp_path / "rendered_cap"
+    capped = prep.extract_and_simplify_pdf(
+        pdf_path, output_dir=out_dir_cap, render_dpi=72, max_visual_pages=1
+    )
+    assert len(list(out_dir_cap.glob("*.png"))) == 1
+    assert "skipped by visual budget" in capped

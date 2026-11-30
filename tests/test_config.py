@@ -25,6 +25,8 @@ needs_review_dir: "./manual_review"
 default_domain: "SOFTWARE_BACKEND"
 prompt_language: "zh-TW"
 prefer_google_models: false
+pdf_render_dpi: 144
+max_visual_pages: 5
 extra_tool_dirs:
   - "./custom_tools/bin"
 archive_routes:
@@ -44,6 +46,8 @@ archive_routes:
     assert cfg.needs_review_dir == (tmp_path / "manual_review").resolve()
     assert cfg.prompt_language == "zh-TW"
     assert cfg.prefer_google_models is False
+    assert cfg.pdf_render_dpi == 144
+    assert cfg.max_visual_pages == 5
     assert cfg.extra_tool_dirs == [(tmp_path / "custom_tools" / "bin").resolve()]
     assert cfg.resolve_archive_dir("HARDWARE_RTL") == (tmp_path / "out" / "hw").resolve()
     assert cfg.resolve_archive_dir("UNKNOWN_DOMAIN") == (tmp_path / "out" / "sw").resolve()
@@ -98,6 +102,10 @@ def test_normalize_prompt_language(raw: str, expected: str) -> None:
         "prefer_google_models: 'yes'",
         "extra_tool_dirs: 'not-a-list'",
         "prompt_language: 'fr'",
+        "pdf_render_dpi: 0",
+        "pdf_render_dpi: true",
+        "max_visual_pages: -1",
+        "max_visual_pages: false",
         "watch_dir: [unclosed",
     ],
 )
