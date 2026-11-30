@@ -30,6 +30,8 @@ DEFAULT_PROCESSED_DIR = "./processed_drops"
 DEFAULT_NEEDS_REVIEW_DIR = "./needs_review"
 DEFAULT_DOMAIN = "GENERAL"
 DEFAULT_PROMPT_LANGUAGE = "en"
+DEFAULT_PDF_RENDER_DPI = 120
+DEFAULT_MAX_VISUAL_PAGES = 8
 
 SUPPORTED_PROMPT_LANGUAGES: dict[str, str] = {
     "en": "en",
@@ -72,6 +74,8 @@ class PipelineConfig:
     prompt_language: str = DEFAULT_PROMPT_LANGUAGE
     prefer_google_models: bool = True
     extra_tool_dirs: list[Path] = field(default_factory=list)
+    pdf_render_dpi: int = DEFAULT_PDF_RENDER_DPI
+    max_visual_pages: int = DEFAULT_MAX_VISUAL_PAGES
     config_path: Path | None = None
     loaded_from_file: bool = False
 
@@ -151,6 +155,16 @@ def validate_config_data(data: Any) -> dict[str, Any]:
         if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip() for d in dirs):
             raise ValueError("Config field 'extra_tool_dirs' must be a list of non-empty strings.")
 
+    if "pdf_render_dpi" in data:
+        dpi = data["pdf_render_dpi"]
+        if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi <= 0:
+            raise ValueError("Config field 'pdf_render_dpi' must be a positive integer.")
+
+    if "max_visual_pages" in data:
+        max_pages = data["max_visual_pages"]
+        if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 0:
+            raise ValueError("Config field 'max_visual_pages' must be a non-negative integer.")
+
     return data
 
 
@@ -168,6 +182,8 @@ def _build_default_config(base_dir: Path, config_path: Path) -> PipelineConfig:
         prompt_language=DEFAULT_PROMPT_LANGUAGE,
         prefer_google_models=True,
         extra_tool_dirs=[],
+        pdf_render_dpi=DEFAULT_PDF_RENDER_DPI,
+        max_visual_pages=DEFAULT_MAX_VISUAL_PAGES,
         config_path=config_path,
         loaded_from_file=False,
     )
@@ -224,6 +240,8 @@ def load_config(
         prompt_language=prompt_language,
         prefer_google_models=data.get("prefer_google_models", True),
         extra_tool_dirs=extra_tool_dirs,
+        pdf_render_dpi=data.get("pdf_render_dpi", DEFAULT_PDF_RENDER_DPI),
+        max_visual_pages=data.get("max_visual_pages", DEFAULT_MAX_VISUAL_PAGES),
         config_path=target.resolve(),
         loaded_from_file=True,
     )

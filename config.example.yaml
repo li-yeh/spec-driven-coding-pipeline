@@ -24,6 +24,10 @@ prompt_language: "zh-TW"
 # Prefer Google (gemini-*) model IDs when fetching live models to preserve external quota
 prefer_google_models: true
 
+# PDF visual page rendering DPI and maximum rendered visual pages per document (0 = unlimited)
+pdf_render_dpi: 120
+max_visual_pages: 8
+
 # Optional extra directories appended to subprocess PATH (e.g., local compiler/simulator bins)
 extra_tool_dirs: []
 # extra_tool_dirs:

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import time
+from collections import Counter
+from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -23,20 +27,44 @@ IGNORED_DIR_SUFFIXES = (".runs", ".cache", ".sim", ".ip_user_files", ".gen", ".h
 IGNORED_DIR_NAMES = {"__pycache__", ".git", ".Xil", "node_modules", ".venv"} | TEMP_DIRS
 IGNORED_FILE_SUFFIXES = (".jou", ".log", ".bak")
 
-# Minimum RGB channel spread to classify text as colored (excludes black/gray/white)
-_COLOR_CHROMA_THRESHOLD = 30
-# Minimum bounding-box dimension (points) for substantive vector shapes
-_VECTOR_BOX_MIN_PT = 5.0
-# Minimum multi-segment vector count to classify drawings as a diagram/table
-_VECTOR_MIN_SHAPES = 3
+# Visual page filtering thresholds (exclude slide chrome, page-sized backgrounds, dividers, tiny icons)
+_COLOR_CHROMA_THRESHOLD = 35
+_IMAGE_MIN_WIDTH_PT, _IMAGE_MIN_HEIGHT_PT, _IMAGE_MIN_AREA_PT2 = 36.0, 24.0, 1200.0
+_VECTOR_BG_RATIO = 0.85
+_VECTOR_DIVIDER_THICKNESS_PT, _VECTOR_DIVIDER_SPAN_RATIO = 2.0, 0.35
+_VECTOR_AREA_MIN_PT, _VECTOR_PRIMITIVE_MIN_PT = 15.0, 10.0
+_VECTOR_MIN_AREA_SHAPES, _VECTOR_MIN_SUBSTANTIAL_SHAPES = 3, 5
+DEFAULT_RENDER_DPI = 120
+DEFAULT_MAX_VISUAL_PAGES = 8
 
 
-def wait_until_stable(folder: Path, timeout: int = 20) -> bool:
+@dataclass
+class PdfTemplateProfile:
+    """Multi-page PDF master template fingerprint (repeated images, vector frames, and theme colors)."""
+
+    template_image_xrefs: set[int] = field(default_factory=set)
+    template_drawing_keys: set[tuple[int, int, int, int]] = field(default_factory=set)
+    theme_text_colors: set[int] = field(default_factory=set)
+
+
+@dataclass
+class _PageSnapshot:
+    """Single-pass cached snapshot of a PyMuPDF page for template profiling and visual analysis."""
+
+    index: int
+    page: Any
+    lines: list[str]
+    images: list[Any]
+    drawings: list[Any]
+    span_lines: list[list[tuple[str, int | None]]]
+
+
+def wait_until_stable(folder: Path, timeout: int = 20, poll_interval: float = 0.8) -> bool:
     """Debounce incoming drops by waiting until file sizes stop changing."""
     start = time.time()
     last_snap: dict[str, int] = {}
     while time.time() - start < timeout:
-        snap = {}
+        snap: dict[str, int] = {}
         for p in folder.rglob("*"):
             if p.is_file():
                 try:
@@ -46,13 +74,12 @@ def wait_until_stable(folder: Path, timeout: int = 20) -> bool:
         if snap and snap == last_snap:
             return True
         last_snap = snap
-        time.sleep(1.5)
+        time.sleep(poll_interval)
     return bool(last_snap)
 
 
 def _normalize_page_text(raw: str) -> list[str]:
-    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
-    return [ln for ln in lines if ln]
+    return [ln for ln in (re.sub(r"[ \t]+", " ", x).strip() for x in raw.splitlines()) if ln]
 
 
 def _is_colored_rgb(color_int: int) -> bool:
@@ -62,74 +89,199 @@ def _is_colored_rgb(color_int: int) -> bool:
     return (max(r, g, b) - min(r, g, b)) > _COLOR_CHROMA_THRESHOLD
 
 
-def detect_page_visual_elements(page: Any) -> list[str]:
-    """Detect raster images, vector graphics, and colored highlight text on a PyMuPDF page."""
-    reasons: list[str] = []
+def _drawing_bbox_key(rect: Any) -> tuple[int, int, int, int]:
+    """Quantize a vector bounding box to a 2pt grid for cross-page master frame matching."""
+    return tuple(  # type: ignore[return-value]
+        int(round(float(v) / 2.0) * 2) for v in (rect.x0, rect.y0, rect.x1, rect.y1)
+    )
 
-    # 1. Raster images
-    try:
-        if page.get_images(full=True):
-            reasons.append("images")
-    except Exception:
-        pass
 
-    # 2. Vector graphics (block diagrams, timing waveforms, flowcharts, tables)
+def _extract_span_lines(page: Any) -> list[list[tuple[str, int | None]]]:
+    result: list[list[tuple[str, int | None]]] = []
     try:
-        drawings = page.get_drawings() or []
-        substantial_shapes = 0
-        has_area_shape = False
-        for d in drawings:
-            rect = d.get("rect")
-            if rect is None:
-                continue
-            width = abs(float(rect.width))
-            height = abs(float(rect.height))
-            if width >= _VECTOR_BOX_MIN_PT and height >= _VECTOR_BOX_MIN_PT:
-                has_area_shape = True
-                substantial_shapes += 1
-            elif width >= _VECTOR_BOX_MIN_PT or height >= _VECTOR_BOX_MIN_PT:
-                # Ignore isolated header/footer rules while keeping multi-segment tables/waveforms
-                substantial_shapes += 1
-        if has_area_shape or substantial_shapes >= _VECTOR_MIN_SHAPES:
-            reasons.append("vector_graphics")
-    except Exception:
-        pass
-
-    # 3. Colored emphasis text (non-grayscale RGB spans such as red warnings or blue notes)
-    try:
-        text_dict = page.get_text("dict") or {}
-        found_color = False
-        for block in text_dict.get("blocks", []):
+        for block in (page.get_text("dict") or {}).get("blocks", []):
             for line in block.get("lines", []):
-                for span in line.get("spans", []):
-                    if not (span.get("text") or "").strip():
-                        continue
-                    color = span.get("color")
-                    if isinstance(color, int) and _is_colored_rgb(color):
-                        found_color = True
-                        break
-                if found_color:
-                    break
-            if found_color:
-                break
-        if found_color:
-            reasons.append("colored_text")
+                spans = [
+                    (
+                        (s.get("text") or "").strip(),
+                        s.get("color") if isinstance(s.get("color"), int) else None,
+                    )
+                    for s in line.get("spans", [])
+                ]
+                if spans:
+                    result.append(spans)
     except Exception:
         pass
+    return result
 
-    return reasons
+
+def _snapshot_page(index: int, page: Any) -> _PageSnapshot:
+    try:
+        images = list(page.get_images(full=True) or [])
+    except Exception:
+        images = []
+    try:
+        drawings = list(page.get_drawings() or [])
+    except Exception:
+        drawings = []
+    return _PageSnapshot(
+        index=index,
+        page=page,
+        lines=_normalize_page_text(page.get_text("text") or ""),
+        images=images,
+        drawings=drawings,
+        span_lines=_extract_span_lines(page),
+    )
+
+
+def _build_template_profile(snapshots: list[_PageSnapshot]) -> PdfTemplateProfile:
+    """Identify recurring master-slide images, vector frames, and theme colors across pages."""
+    total = len(snapshots)
+    if total < 3:
+        return PdfTemplateProfile()
+
+    repeat_min = max(3, math.ceil(total * 0.4))
+    theme_min = max(3, math.ceil(total * 0.65))
+    img_cnt: Counter[int] = Counter()
+    draw_cnt: Counter[tuple[int, int, int, int]] = Counter()
+    color_cnt: Counter[int] = Counter()
+
+    for snap in snapshots:
+        img_cnt.update({int(im[0]) for im in snap.images})
+        draw_cnt.update({_drawing_bbox_key(d["rect"]) for d in snap.drawings if d.get("rect") is not None})
+        color_cnt.update(
+            {
+                color
+                for spans in snap.span_lines
+                for txt, color in spans
+                if txt and color is not None and _is_colored_rgb(color)
+            }
+        )
+
+    return PdfTemplateProfile(
+        template_image_xrefs={k for k, c in img_cnt.items() if c >= repeat_min},
+        template_drawing_keys={k for k, c in draw_cnt.items() if c >= repeat_min},
+        theme_text_colors={k for k, c in color_cnt.items() if c >= theme_min},
+    )
+
+
+def _extract_emphasis_phrases(
+    span_lines: list[list[tuple[str, int | None]]],
+    theme_colors: set[int],
+    max_phrases: int = 8,
+) -> list[str]:
+    """Merge adjacent colored non-theme text spans on the same line into inline emphasis phrases."""
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for spans in span_lines:
+        for is_emph, group in groupby(
+            spans,
+            key=lambda item: (
+                bool(item[0])
+                and item[1] is not None
+                and _is_colored_rgb(item[1])
+                and item[1] not in theme_colors
+            ),
+        ):
+            if not is_emph:
+                continue
+            phrase = re.sub(r"\s+", " ", " ".join(txt for txt, _ in group)).strip()
+            if len(phrase) >= 2 and phrase not in seen:
+                seen.add(phrase)
+                phrases.append(phrase)
+                if len(phrases) >= max_phrases:
+                    return phrases
+    return phrases
+
+
+def _analyze_snapshot(snap: _PageSnapshot, prof: PdfTemplateProfile) -> tuple[list[str], int, list[str]]:
+    """Analyze a cached page snapshot and return (render_reasons, visual_score, emphasis_phrases)."""
+    reasons: list[str] = []
+    score = 0
+    page_rect = getattr(snap.page, "rect", None)
+    page_w = abs(float(page_rect.width)) if page_rect is not None else 720.0
+    page_h = abs(float(page_rect.height)) if page_rect is not None else 540.0
+
+    # 1. Non-template raster content images
+    content_imgs = 0
+    for im in snap.images:
+        xref = int(im[0])
+        if xref in prof.template_image_xrefs:
+            continue
+        try:
+            rects = snap.page.get_image_rects(xref) or []
+        except Exception:
+            rects = []
+        valid = False
+        for r in rects:
+            clipped = (r & page_rect) if page_rect is not None else r
+            if getattr(clipped, "is_empty", False):
+                continue
+            w, h = abs(float(clipped.width)), abs(float(clipped.height))
+            if w >= _IMAGE_MIN_WIDTH_PT and h >= _IMAGE_MIN_HEIGHT_PT and (w * h) >= _IMAGE_MIN_AREA_PT2:
+                valid = True
+                break
+        if not rects and len(im) >= 4 and int(im[2] or 0) >= 48 and int(im[3] or 0) >= 32:
+            valid = True
+        content_imgs += int(valid)
+    if content_imgs:
+        reasons.append("images")
+        score += 20 * content_imgs
+
+    # 2. Non-template structured vector graphics (exclude full-page backdrops, dividers, stray chrome)
+    area_shapes = 0
+    substantial = 0
+    for d in snap.drawings:
+        rect = d.get("rect")
+        if rect is None or _drawing_bbox_key(rect) in prof.template_drawing_keys:
+            continue
+        w, h = abs(float(rect.width)), abs(float(rect.height))
+        if w >= page_w * _VECTOR_BG_RATIO and h >= page_h * _VECTOR_BG_RATIO:
+            continue
+        if (h < _VECTOR_DIVIDER_THICKNESS_PT and w >= page_w * _VECTOR_DIVIDER_SPAN_RATIO) or (
+            w < _VECTOR_DIVIDER_THICKNESS_PT and h >= page_h * _VECTOR_DIVIDER_SPAN_RATIO
+        ):
+            continue
+        if w < _VECTOR_PRIMITIVE_MIN_PT and h < _VECTOR_PRIMITIVE_MIN_PT:
+            continue
+        substantial += 1
+        if w >= _VECTOR_AREA_MIN_PT and h >= _VECTOR_AREA_MIN_PT:
+            area_shapes += 1
+
+    if area_shapes >= _VECTOR_MIN_AREA_SHAPES or substantial >= _VECTOR_MIN_SUBSTANTIAL_SHAPES:
+        reasons.append("vector_graphics")
+        score += min(50, area_shapes * 4 + substantial)
+
+    # 3. Non-theme colored emphasis text (inlined as text annotation; does not trigger PNG rendering alone)
+    emphasis = _extract_emphasis_phrases(snap.span_lines, prof.theme_text_colors)
+    return reasons, score, emphasis
+
+
+def analyze_page_visuals(
+    page: Any,
+    profile: PdfTemplateProfile | None = None,
+) -> tuple[list[str], int, list[str]]:
+    """Analyze visual rendering reasons, priority score, and emphasis text for a single PyMuPDF page."""
+    return _analyze_snapshot(_snapshot_page(1, page), profile or PdfTemplateProfile())
+
+
+def detect_page_visual_elements(
+    page: Any,
+    profile: PdfTemplateProfile | None = None,
+) -> list[str]:
+    """Backward-compatible helper returning visual render reasons for a single page."""
+    return analyze_page_visuals(page, profile=profile)[0]
 
 
 def _extract_pdf_with_pypdf(pdf_path: Path) -> str:
     """Text-only fallback extractor using pypdf when PyMuPDF is unavailable."""
     from pypdf import PdfReader
 
-    reader = PdfReader(str(pdf_path))
-    pages: list[str] = []
-    for i, page in enumerate(reader.pages, 1):
-        lines = _normalize_page_text(page.extract_text() or "")
-        if lines:
-            pages.append(f"--- Page {i} ---\n" + "\n".join(lines))
+    pages = [
+        f"--- Page {i} ---\n" + "\n".join(lines)
+        for i, page in enumerate(PdfReader(str(pdf_path)).pages, 1)
+        if (lines := _normalize_page_text(page.extract_text() or ""))
+    ]
     return "\n\n".join(pages)
 
 
@@ -137,12 +289,13 @@ def extract_and_simplify_pdf(
     pdf_path: Path,
     output_dir: Path | None = None,
     page_prefix: str = SPEC_PAGE_PREFIX,
-    render_dpi: int = 150,
+    render_dpi: int = DEFAULT_RENDER_DPI,
+    max_visual_pages: int = DEFAULT_MAX_VISUAL_PAGES,
 ) -> str:
     """
-    Extract and whitespace-compress PDF text to minimize downstream token consumption.
-    When PyMuPDF is installed, also detects raster images, vector graphics, and colored text;
-    if `output_dir` is given, renders only pages containing visual elements to PNG files.
+    Extract and whitespace-compress PDF text while profiling multi-page master chrome.
+    Renders only pages containing substantive diagrams/images within `max_visual_pages` budget,
+    and annotates non-theme colored emphasis text inline to minimize multimodal token overhead.
     """
     try:
         try:
@@ -152,33 +305,42 @@ def extract_and_simplify_pdf(
     except ImportError:
         return _extract_pdf_with_pypdf(pdf_path)
 
-    pages: list[str] = []
     with fitz.open(str(pdf_path)) as doc:
-        for i, page in enumerate(doc, 1):
-            lines = _normalize_page_text(page.get_text("text") or "")
-            visual_reasons = detect_page_visual_elements(page)
+        snapshots = [_snapshot_page(i, page) for i, page in enumerate(doc, 1)]
+        profile = _build_template_profile(snapshots)
+        analyzed = [(snap, *_analyze_snapshot(snap, profile)) for snap in snapshots]
 
-            visual_note = ""
-            if visual_reasons:
-                reason_str = ", ".join(visual_reasons)
-                if output_dir is not None:
+        visual_pages = [(snap.index, score) for snap, reasons, score, _ in analyzed if reasons]
+        if max_visual_pages > 0 and len(visual_pages) > max_visual_pages:
+            render_set = {
+                idx for idx, _ in sorted(visual_pages, key=lambda x: (-x[1], x[0]))[:max_visual_pages]
+            }
+        else:
+            render_set = {idx for idx, _ in visual_pages}
+
+        pages_md: list[str] = []
+        for snap, reasons, _, emphasis in analyzed:
+            notes: list[str] = []
+            if reasons:
+                reason_str = ", ".join(reasons)
+                if output_dir is not None and snap.index in render_set:
                     output_dir.mkdir(parents=True, exist_ok=True)
-                    img_name = f"{page_prefix}_{i}.png"
-                    pix = page.get_pixmap(dpi=render_dpi)
-                    pix.save(str(output_dir / img_name))
-                    visual_note = f"[Visual Content Detected: {reason_str} -> see {img_name}]"
+                    img_name = f"{page_prefix}_{snap.index}.png"
+                    snap.page.get_pixmap(dpi=render_dpi).save(str(output_dir / img_name))
+                    notes.append(f"[Visual Content Detected: {reason_str} -> see {img_name}]")
+                elif output_dir is not None:
+                    notes.append(f"[Visual Content Detected: {reason_str} (skipped by visual budget)]")
                 else:
-                    visual_note = f"[Visual Content Detected: {reason_str}]"
+                    notes.append(f"[Visual Content Detected: {reason_str}]")
 
-            if lines or visual_note:
-                body_parts = []
-                if visual_note:
-                    body_parts.append(visual_note)
-                if lines:
-                    body_parts.append("\n".join(lines))
-                pages.append(f"--- Page {i} ---\n" + "\n".join(body_parts))
+            if emphasis:
+                notes.append(f"[Emphasis Text: {'; '.join(f'\"{p}\"' for p in emphasis)}]")
 
-    return "\n\n".join(pages)
+            if snap.lines or notes:
+                body = notes + (["\n".join(snap.lines)] if snap.lines else [])
+                pages_md.append(f"--- Page {snap.index} ---\n" + "\n".join(body))
+
+    return "\n\n".join(pages_md)
 
 
 def copy_project_preserving_structure(src_dir: Path, dst_dir: Path) -> list[Path]:
@@ -214,28 +376,21 @@ def restore_excluded_files(src_dir: Path, dst_dir: Path, rel_paths: list[Path]) 
 
 
 def _is_tree_noise(rel_path: Path) -> bool:
-    for part in rel_path.parts[:-1]:
-        if part in IGNORED_DIR_NAMES or part.endswith(IGNORED_DIR_SUFFIXES):
-            return True
-    name = rel_path.name
-    if name in CONTROL_FILES:
+    if any(part in IGNORED_DIR_NAMES or part.endswith(IGNORED_DIR_SUFFIXES) for part in rel_path.parts[:-1]):
         return True
-    if name.startswith(f"{SPEC_PAGE_PREFIX}_") and name.lower().endswith(".png"):
+    name = rel_path.name
+    if name in CONTROL_FILES or (name.startswith(f"{SPEC_PAGE_PREFIX}_") and name.lower().endswith(".png")):
         return True
     return name.lower().endswith(IGNORED_FILE_SUFFIXES)
 
 
 def build_file_tree(work_dir: Path) -> str:
     """List relevant source/config/test files with sizes, filtering IDE noise non-destructively."""
-    rows = []
-    for p in sorted(work_dir.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(work_dir)
-        if _is_tree_noise(rel):
-            continue
-        rows.append(f"{rel.as_posix()} ({p.stat().st_size / 1024:.1f} KB)")
-    return "\n".join(rows)
+    return "\n".join(
+        f"{rel.as_posix()} ({p.stat().st_size / 1024:.1f} KB)"
+        for p in sorted(work_dir.rglob("*"))
+        if p.is_file() and not _is_tree_noise(rel := p.relative_to(work_dir))
+    )
 
 
 def detect_local_tools(extra_dirs: list[Path] | None = None) -> str:
