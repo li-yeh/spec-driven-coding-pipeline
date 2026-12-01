@@ -14,6 +14,8 @@ CONTROL_FILES: set[str] = {
     "_AVAILABLE_TOOLS.txt",
     "_AVAILABLE_MODELS.txt",
     "_PLAN.json",
+    "_STATUS.md",
+    "_STATE.json",
 }
 
 # Isolated scratch directory for Stage 5/6 temporary test harnesses and build outputs

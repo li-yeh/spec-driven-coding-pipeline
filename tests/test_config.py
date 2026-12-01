@@ -118,5 +118,7 @@ def test_load_config_rejects_invalid_yaml_or_schema(tmp_path: Path, content: str
 
 
 def test_control_files_and_temp_dirs_constants() -> None:
-    assert {"_CLEAN_SPEC.md", "_FILE_TREE.txt", "_PLAN.json"}.issubset(CONTROL_FILES)
+    assert {"_CLEAN_SPEC.md", "_FILE_TREE.txt", "_PLAN.json", "_STATUS.md", "_STATE.json"}.issubset(
+        CONTROL_FILES
+    )
     assert "_ai_tmp" in TEMP_DIRS
