@@ -6,7 +6,7 @@
 # Monitored dropzone directory (drop task folders containing a .pdf or spec.md here)
 watch_dir: "./dropzone"
 
-# Isolated execution sandbox (cleared and recreated cleanly before each task)
+# Isolated execution sandbox (supports checkpoint resume via _STATE.json)
 sandbox_dir: "./active_sandbox"
 
 # Destination for original drop packages after verification succeeds
@@ -43,6 +43,10 @@ archive_routes:
 # ==============================================================================
 # Optional / Advanced Settings (zero-config defaults apply when omitted)
 # ==============================================================================
+# always_audit_plan: false          # Set true to always run Stage 2 even for SIMPLE single-file tasks
+# max_goldfish_patch_lines: 30      # Stage 6 patches larger than this trigger read-only Stage 6b recheck
+# strict_post_patch_recheck: false  # Set true to always run Stage 6b whenever Stage 6 modifies any file
+#
 # model_policy:
 #   prefer_google_models: true
 #   strict_google_models: false     # Set true to abort instead of falling back to `auto` if all candidates fail

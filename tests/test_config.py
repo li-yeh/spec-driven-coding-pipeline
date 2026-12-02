@@ -118,16 +118,24 @@ def test_load_config_rejects_invalid_yaml_or_schema(tmp_path: Path, content: str
 
 
 def test_control_files_and_temp_dirs_constants() -> None:
-    assert {"_CLEAN_SPEC.md", "_FILE_TREE.txt", "_PLAN.json", "_STATUS.md", "_STATE.json"}.issubset(
-        CONTROL_FILES
-    )
-    assert "_ai_tmp" in TEMP_DIRS
+    assert {
+        "_CLEAN_SPEC.md",
+        "_FILE_TREE.txt",
+        "_PLAN.json",
+        "_STATUS.md",
+        "_STATE.json",
+        "_CHANGE_DIFF.patch",
+    }.issubset(CONTROL_FILES)
+    assert {"_ai_tmp", "_ai_guard"}.issubset(TEMP_DIRS)
 
 
 def test_model_policy_and_routing_yaml_parsing(tmp_path: Path) -> None:
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text(
         """
+always_audit_plan: true
+max_goldfish_patch_lines: 20
+strict_post_patch_recheck: true
 model_policy:
   prefer_google_models: true
   strict_google_models: true
@@ -145,6 +153,9 @@ model_routing:
     )
 
     cfg = load_config(cfg_file)
+    assert cfg.always_audit_plan is True
+    assert cfg.max_goldfish_patch_lines == 20
+    assert cfg.strict_post_patch_recheck is True
     assert cfg.model_policy.strict_google_models is True
     assert cfg.model_policy.deny_patterns == ("*carbon*",)
     assert cfg.model_policy.preferred_families == ("neon", "hydrogen")
