@@ -5,6 +5,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from typing import Any
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from pipeline import agy_runner, prep, prompts, status_tracker
+from pipeline import agy_runner, prep, prompts, sandbox_guard, status_tracker
 from pipeline.config import (
     CONTROL_FILES,
     DEFAULT_STAGE_EFFORTS,
@@ -35,7 +36,10 @@ STAGE_TIMEOUTS: dict[str, str] = {
     "stage5_r1": "15m",
     "stage5_r2": "20m",
     "stage6": "15m",
+    "stage6b": "8m",
 }
+
+_POST_PATCH_TEST_TIMEOUT_SEC = 180
 
 
 class _StageFailed(Exception):
@@ -59,13 +63,17 @@ def _unique_dest(parent: Path, name: str) -> Path:
     return parent / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}" if dest.exists() else dest
 
 
-def _pick_model(models_cfg: dict, key: str, default_effort: str) -> tuple[str | None, str]:
-    entry = models_cfg.get(key) or {}
-    return entry.get("model"), entry.get("effort", default_effort)
+def _has_final_marker(output: str, marker: str) -> bool:
+    """Strictly verify that the final non-empty line equals `marker` (ignoring surrounding backticks/spaces)."""
+    for raw_line in reversed((output or "").splitlines()):
+        cleaned = raw_line.strip().strip("`").strip()
+        if cleaned:
+            return cleaned == marker
+    return False
 
 
 def _cleanup_sandbox_artifacts(sandbox_root: Path) -> None:
-    """Remove temporary pipeline control files, rendered visual pages, and _ai_tmp without touching user files."""
+    """Remove temporary pipeline control files, rendered visual pages, and temp dirs without touching user files."""
     for fname in CONTROL_FILES:
         (sandbox_root / fname).unlink(missing_ok=True)
         (sandbox_root / f"{fname}.tmp").unlink(missing_ok=True)
@@ -104,6 +112,67 @@ def _discover_spec_files(outer_drop_dir: Path) -> tuple[str, list[Path]]:
         return "md", md_candidates
 
     return "none", []
+
+
+def _load_live_models_from_sandbox(sandbox_root: Path) -> list[str]:
+    models_path = sandbox_root / "_AVAILABLE_MODELS.txt"
+    if not models_path.is_file():
+        return []
+    return agy_runner.parse_live_model_ids(models_path.read_text(encoding="utf-8"))
+
+
+def _role_runner_kwargs(
+    role: str,
+    cfg: PipelineConfig,
+    live_models: Sequence[str],
+) -> dict[str, Any]:
+    """Build deterministic model_candidates / effort / policy kwargs for a pipeline role."""
+    route = cfg.model_routing.get(role) or StageModelRoute(
+        models=("auto",), effort=DEFAULT_STAGE_EFFORTS.get(role, "medium")
+    )
+    explicit_candidates, effort = agy_runner.resolve_stage_candidates(
+        role, route, live_models, cfg.model_policy
+    )
+    kwargs: dict[str, Any] = {
+        "effort": effort,
+        "prefer_google_models": cfg.model_policy.prefer_google_models,
+        "extra_tool_dirs": cfg.extra_tool_dirs,
+        "model_policy": cfg.model_policy,
+    }
+    if explicit_candidates:
+        kwargs["model_candidates"] = explicit_candidates
+    return kwargs
+
+
+def _run_verification_command(
+    cwd: Path,
+    test_cmd: str,
+    extra_tool_dirs: list[Path] | None = None,
+    timeout_sec: int = _POST_PATCH_TEST_TIMEOUT_SEC,
+) -> tuple[bool, str]:
+    """Independently run `test_cmd` from Python to verify a post-Stage-6 patch."""
+    cmd = (test_cmd or "").strip()
+    if not cmd:
+        return True, "(no test_command configured)"
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(cwd),
+            env=agy_runner._runtime_env(extra_tool_dirs),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"Post-patch verification timed out after {timeout_sec}s: {cmd}"
+    except OSError as exc:
+        return False, f"Failed to execute verification command '{cmd}': {exc}"
+
+    combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+    return proc.returncode == 0, combined[-2000:]
 
 
 @contextmanager
@@ -160,44 +229,6 @@ def _stage_scope(
         status_tracker.save_status(sandbox_root, state)
 
 
-def _load_live_models_from_sandbox(sandbox_root: Path) -> list[str]:
-    models_path = sandbox_root / "_AVAILABLE_MODELS.txt"
-    if not models_path.is_file():
-        return []
-    return agy_runner.parse_live_model_ids(models_path.read_text(encoding="utf-8"))
-
-
-def _role_runner_kwargs(
-    role: str,
-    cfg: PipelineConfig,
-    live_models: Sequence[str],
-) -> dict[str, Any]:
-    """Build deterministic model_candidates / effort / policy kwargs for a pipeline role."""
-    route = cfg.model_routing.get(role) or StageModelRoute(
-        models=("auto",), effort=DEFAULT_STAGE_EFFORTS.get(role, "medium")
-    )
-    explicit_candidates, effort = agy_runner.resolve_stage_candidates(
-        role, route, live_models, cfg.model_policy
-    )
-    kwargs: dict[str, Any] = {
-        "effort": effort,
-        "prefer_google_models": cfg.model_policy.prefer_google_models,
-        "extra_tool_dirs": cfg.extra_tool_dirs,
-        "model_policy": cfg.model_policy,
-    }
-    if explicit_candidates:
-        kwargs["model_candidates"] = explicit_candidates
-    return kwargs
-
-
-def _runner_opts(cfg: PipelineConfig) -> dict[str, Any]:
-    return {
-        "prefer_google_models": cfg.model_policy.prefer_google_models,
-        "extra_tool_dirs": cfg.extra_tool_dirs,
-        "model_policy": cfg.model_policy,
-    }
-
-
 def _init_or_resume_sandbox(
     outer_drop_dir: Path,
     sandbox_root: Path,
@@ -228,9 +259,14 @@ def _init_or_resume_sandbox(
         models_path = sandbox_root / "_AVAILABLE_MODELS.txt"
         if not models_path.is_file() or not models_path.read_text(encoding="utf-8").strip():
             models_path.write_text(
-                agy_runner.fetch_live_models(prefer_google_models=cfg.prefer_google_models),
+                agy_runner.fetch_live_models(
+                    prefer_google_models=cfg.model_policy.prefer_google_models,
+                    policy=cfg.model_policy,
+                ),
                 encoding="utf-8",
             )
+        if sandbox_guard.load_manifest(sandbox_root) is None:
+            sandbox_guard.create_baseline(sandbox_root, cfg.protected_globs)
 
         done_ids = status_tracker.completed_stage_ids(resumed)
         resumed["overall_status"] = "RUNNING"
@@ -289,6 +325,7 @@ def _init_or_resume_sandbox(
         ),
         encoding="utf-8",
     )
+    manifest = sandbox_guard.create_baseline(sandbox_root, cfg.protected_globs)
 
     elapsed0 = time.monotonic() - t0
     state = status_tracker.create_initial_state(
@@ -302,7 +339,7 @@ def _init_or_resume_sandbox(
     status_tracker.save_status(sandbox_root, state)
     print(
         f"[OK] [Stage 0] Structure copied, spec prepared ({len(clean_spec)} chars, "
-        f"{len(rendered)} visual pages, {elapsed0:.1f}s), "
+        f"{len(rendered)} visual pages, {len(manifest['protected'])} protected files, {elapsed0:.1f}s), "
         f"live models & local tools indexed (prompt_language={cfg.prompt_language}).",
         flush=True,
     )
@@ -313,11 +350,12 @@ def _run_plan_stage(
     state: dict[str, Any],
     sandbox_root: Path,
     cfg: PipelineConfig,
+    live_models: Sequence[str],
     stage_id: str,
+    role: str,
     label: str,
     step_title: str,
     prompt_text: str,
-    effort: str,
 ) -> None:
     if status_tracker.is_stage_done(state, stage_id):
         print(f"[SKIP] [{label}] Already completed in previous run.", flush=True)
@@ -327,13 +365,34 @@ def _run_plan_stage(
             sandbox_root,
             step_title,
             prompt_text,
-            effort=effort,
             timeout=STAGE_TIMEOUTS[stage_id],
-            **_runner_opts(cfg),
+            **_role_runner_kwargs(role, cfg, live_models),
         )
         meta.record(res)
         plan_obj = prep.load_plan_json(sandbox_root / "_PLAN.json")
+        extra_protected = plan_obj.get("protected_files") or []
+        if isinstance(extra_protected, list) and extra_protected:
+            sandbox_guard.register_protected_files(sandbox_root, extra_protected)
         status_tracker.sync_plan_into_state(state, plan_obj, label)
+
+
+def _should_skip_stage2(plan: dict[str, Any], cfg: PipelineConfig) -> bool:
+    if cfg.always_audit_plan:
+        return False
+    complexity = str(plan.get("complexity") or "").strip().upper()
+    mode = str(plan.get("execution_mode") or "SINGLE_STRONG").strip().upper()
+    return complexity == "SIMPLE" and mode == "SINGLE_STRONG"
+
+
+def _build_stage4_target_guidance(plan: dict[str, Any]) -> str:
+    parts: list[str] = []
+    targets = plan.get("target_files") or []
+    if isinstance(targets, list) and targets:
+        parts.append("Target files: " + ", ".join(str(t) for t in targets))
+    legacy_impl = (plan.get("implementation_prompt") or "").strip()
+    if legacy_impl:
+        parts.append(legacy_impl)
+    return "\n".join(parts) if parts else "Follow _CLEAN_SPEC.md and edit implementation files in place."
 
 
 def _run_stage4(
@@ -341,29 +400,26 @@ def _run_stage4(
     sandbox_root: Path,
     plan: dict[str, Any],
     cfg: PipelineConfig,
+    live_models: Sequence[str],
 ) -> None:
     if status_tracker.is_stage_done(state, "stage4"):
         print("[SKIP] [Stage 4] Already completed in previous run.", flush=True)
         return
-    models_cfg = plan.get("models") or {}
     lang = cfg.prompt_language
-    opts = _runner_opts(cfg)
 
     with _stage_scope(state, sandbox_root, "stage4", "Stage 4") as meta:
         if plan.get("execution_mode") == "BATCH_FAST" and plan.get("sub_tasks"):
-            m_imp, e_imp = _pick_model(models_cfg, "implement", "high")
-            if plan.get("skeleton_prompt"):
+            skel_contract = plan.get("skeleton_contract") or plan.get("skeleton_prompt") or ""
+            if skel_contract:
                 if state.get("stage4_skeleton_done"):
                     print("[SKIP] [Stage 4a] Interface skeleton already locked.", flush=True)
                 else:
                     res4a = agy_runner.run_agy_detailed(
                         sandbox_root,
                         "Stage 4a: Lock Multi-File Interface Skeleton",
-                        prompts.stage4_skeleton_prompt(plan["skeleton_prompt"], lang=lang),
-                        model=m_imp,
-                        effort=e_imp,
+                        prompts.stage4_skeleton_prompt(skel_contract, lang=lang),
                         timeout=STAGE_TIMEOUTS["stage4_skeleton"],
-                        **opts,
+                        **_role_runner_kwargs("implement", cfg, live_models),
                     )
                     meta.record(res4a)
                     state["stage4_skeleton_done"] = True
@@ -375,7 +431,6 @@ def _run_stage4(
                     )
                     status_tracker.save_status(sandbox_root, state)
 
-            m_w, e_w = _pick_model(models_cfg, "batch_worker", "medium")
             tasks = plan["sub_tasks"]
             if len(state.get("batch_tasks") or []) != len(tasks):
                 status_tracker.sync_plan_into_state(state, plan, "Stage 4")
@@ -391,10 +446,8 @@ def _run_stage4(
                     sandbox_root,
                     f"Stage 4b: Batch Worker ({i}/{len(tasks)})",
                     prompts.stage4_batch_worker_prompt(task, i, len(tasks), lang=lang),
-                    model=m_w,
-                    effort=e_w,
                     timeout=STAGE_TIMEOUTS["stage4_batch"],
-                    **opts,
+                    **_role_runner_kwargs("batch_worker", cfg, live_models),
                 )
                 meta.record(res4b)
                 bt["status"] = "done"
@@ -407,22 +460,29 @@ def _run_stage4(
                 )
                 status_tracker.save_status(sandbox_root, state)
         else:
-            m_imp, e_imp = _pick_model(models_cfg, "implement", "high")
             res4 = agy_runner.run_agy_detailed(
                 sandbox_root,
                 "Stage 4: Single-Shot Core Implementation",
                 prompts.stage4_single_impl_prompt(
                     plan.get("spec_summary", ""),
-                    plan.get("implementation_prompt", ""),
+                    _build_stage4_target_guidance(plan),
                     lang=lang,
                 ),
-                model=m_imp,
-                effort=e_imp,
                 timeout=STAGE_TIMEOUTS["stage4_single"],
-                **opts,
+                **_role_runner_kwargs("implement", cfg, live_models),
             )
             meta.record(res4)
             status_tracker.absorb_agent_milestone_edits(sandbox_root, state)
+
+        violations = sandbox_guard.verify_invariants(sandbox_root, restore=True)
+        if violations:
+            note = sandbox_guard.format_violations(violations)
+            state["pending_guard_note"] = note
+            meta.note = f"guard restored {len(violations)} file(s)"
+            status_tracker.append_timeline(state, f"Stage 4 guard auto-restored {len(violations)} violation(s)")
+            print(f"[GUARD] {note}", flush=True)
+        else:
+            state["pending_guard_note"] = ""
 
 
 def _run_stage5(
@@ -430,37 +490,45 @@ def _run_stage5(
     sandbox_root: Path,
     plan: dict[str, Any],
     cfg: PipelineConfig,
+    live_models: Sequence[str],
 ) -> None:
     if status_tracker.is_stage_done(state, "stage5"):
         print("[SKIP] [Stage 5] Already completed in previous run.", flush=True)
         return
-    models_cfg = plan.get("models") or {}
     test_cmd = plan.get("test_command", "")
     lang = cfg.prompt_language
-    opts = _runner_opts(cfg)
 
     with _stage_scope(state, sandbox_root, "stage5", "Stage 5") as meta:
         if state.get("stage5_r1_done"):
             debug_out = state.get("stage5_r1_output", "")
             r1_passed = bool(state.get("stage5_r1_passed"))
+            r1_guard_note = state.get("stage5_r1_guard_note", "")
             print("[SKIP] [Stage 5 Round 1] Already completed in previous run.", flush=True)
         else:
-            m_dbg, e_dbg = _pick_model(models_cfg, "debug", "medium")
             res_r1 = agy_runner.run_agy_detailed(
                 sandbox_root,
                 "Stage 5 (Round 1): Local Build & Verification",
-                prompts.stage5_debug_prompt(test_cmd, round_idx=1, lang=lang),
-                model=m_dbg,
-                effort=e_dbg,
+                prompts.stage5_debug_prompt(
+                    test_cmd,
+                    round_idx=1,
+                    guard_note=state.get("pending_guard_note", ""),
+                    lang=lang,
+                ),
                 timeout=STAGE_TIMEOUTS["stage5_r1"],
-                **opts,
+                **_role_runner_kwargs("debug", cfg, live_models),
             )
             debug_out = res_r1.output
-            r1_passed = "[TESTS: PASSED]" in debug_out
+            v1 = sandbox_guard.verify_invariants(sandbox_root, restore=True)
+            r1_guard_note = sandbox_guard.format_violations(v1)
+            r1_passed = _has_final_marker(debug_out, "[TESTS: PASSED]") and not v1
+            if v1:
+                print(f"[GUARD] {r1_guard_note}", flush=True)
             meta.record(res_r1)
             state["stage5_r1_done"] = True
             state["stage5_r1_passed"] = r1_passed
             state["stage5_r1_output"] = debug_out[-4000:]
+            state["stage5_r1_guard_note"] = r1_guard_note
+            state["pending_guard_note"] = ""
             status_tracker.mark_stage(
                 state,
                 "stage5",
@@ -478,26 +546,31 @@ def _run_stage5(
 
         meta.note = "Passed on Round 1"
         if not r1_passed:
-            m_esc, e_esc = _pick_model(models_cfg, "debug_escalation", "high")
             res_r2 = agy_runner.run_agy_detailed(
                 sandbox_root,
                 "Stage 5 (Round 2 Escalation): Deep Debug & Remediation",
-                prompts.stage5_debug_prompt(test_cmd, round_idx=2, prev_log=debug_out, lang=lang),
-                model=m_esc,
-                effort=e_esc,
+                prompts.stage5_debug_prompt(
+                    test_cmd,
+                    round_idx=2,
+                    prev_log=debug_out,
+                    guard_note=r1_guard_note,
+                    lang=lang,
+                ),
                 timeout=STAGE_TIMEOUTS["stage5_r2"],
-                **opts,
+                **_role_runner_kwargs("debug_escalation", cfg, live_models),
             )
+            v2 = sandbox_guard.verify_invariants(sandbox_root, restore=True)
+            if v2:
+                print(f"[GUARD] {sandbox_guard.format_violations(v2)}", flush=True)
             meta.record(res_r2)
-            meta.note = (
-                "Passed on Round 2"
-                if "[TESTS: PASSED]" in res_r2.output
-                else "Round 2 finished (tests still failing)"
-            )
+            r2_passed = _has_final_marker(res_r2.output, "[TESTS: PASSED]") and not v2
+            meta.note = "Passed on Round 2" if r2_passed else "Round 2 finished (tests still failing)"
             status_tracker.append_timeline(
                 state, f"Stage 5 Round 2 finished ({meta.model}, {res_r2.elapsed_sec:.1f}s)"
             )
         status_tracker.absorb_agent_milestone_edits(sandbox_root, state)
+
+    sandbox_guard.generate_change_diff(sandbox_root)
 
 
 def _run_stage6(
@@ -505,28 +578,112 @@ def _run_stage6(
     sandbox_root: Path,
     plan: dict[str, Any],
     cfg: PipelineConfig,
-) -> str:
+    live_models: Sequence[str],
+) -> tuple[str, bool]:
     if status_tracker.is_stage_done(state, "stage6") and (state.get("stage6_output") or "").strip():
         print("[SKIP] [Stage 6] Already completed in previous run.", flush=True)
-        return state["stage6_output"]
-    m_gf, e_gf = _pick_model(plan.get("models") or {}, "goldfish", "high")
+        cached_out = state["stage6_output"]
+        cached_verified = bool(
+            state.get("stage6_verified", _has_final_marker(cached_out, "[STATUS: VERIFIED]"))
+        )
+        return cached_out, cached_verified
+
+    if not (sandbox_root / sandbox_guard.CHANGE_DIFF_FILENAME).is_file():
+        sandbox_guard.generate_change_diff(sandbox_root)
+
+    domain = str(plan.get("domain") or cfg.default_domain)
+    test_cmd = str(plan.get("test_command") or "")
+
     with _stage_scope(state, sandbox_root, "stage6", "Stage 6") as meta:
+        pre_snap = sandbox_guard.capture_review_snapshot(sandbox_root)
         res6 = agy_runner.run_agy_detailed(
             sandbox_root,
             "Stage 6: Goldfish Stateless Red-Team Review",
-            prompts.stage6_goldfish_prompt(plan.get("test_command", ""), lang=cfg.prompt_language),
-            model=m_gf,
-            effort=e_gf,
+            prompts.stage6_goldfish_prompt(
+                test_cmd,
+                domain=domain,
+                max_patch_lines=cfg.max_goldfish_patch_lines,
+                lang=cfg.prompt_language,
+            ),
             timeout=STAGE_TIMEOUTS["stage6"],
-            **_runner_opts(cfg),
+            **_role_runner_kwargs("goldfish", cfg, live_models),
         )
         meta.record(res6)
-        state["stage6_output"] = res6.output
-        verified = "[STATUS: VERIFIED]" in res6.output
-        meta.note = "VERIFIED" if verified else "NEEDS_REVIEW"
+        review_out = res6.output
+
+        violations = sandbox_guard.verify_invariants(sandbox_root, restore=True)
+        verified = _has_final_marker(review_out, "[STATUS: VERIFIED]")
+
+        if violations:
+            guard_report = sandbox_guard.format_violations(violations)
+            review_out = f"{review_out}\n\n{guard_report}"
+            verified = False
+            meta.note = f"NEEDS_REVIEW (guard restored {len(violations)} file(s))"
+            print(f"[GUARD] {guard_report}", flush=True)
+        elif verified:
+            changed_files, changed_lines, patch_diff = sandbox_guard.measure_patch_impact(
+                sandbox_root, pre_snap
+            )
+            if changed_files:
+                print(
+                    f"[VERIFY] Stage 6 patched {len(changed_files)} file(s) ({changed_lines} changed lines); "
+                    "running independent post-patch check...",
+                    flush=True,
+                )
+                test_ok, test_log = _run_verification_command(
+                    sandbox_root, test_cmd, cfg.extra_tool_dirs
+                )
+                if not test_ok:
+                    verified = False
+                    review_out = (
+                        f"{review_out}\n\n[POST-PATCH CHECK FAILED]\n"
+                        f"Command: `{test_cmd}`\n{test_log}"
+                    )
+                    meta.note = "NEEDS_REVIEW (post-patch test failed)"
+                elif changed_lines > cfg.max_goldfish_patch_lines or cfg.strict_post_patch_recheck:
+                    print(
+                        f"[VERIFY] Patch size ({changed_lines} lines) exceeds threshold "
+                        f"({cfg.max_goldfish_patch_lines}) or strict recheck enabled; "
+                        "launching read-only Stage 6b recheck...",
+                        flush=True,
+                    )
+                    pre_6b = sandbox_guard.capture_review_snapshot(sandbox_root)
+                    res6b = agy_runner.run_agy_detailed(
+                        sandbox_root,
+                        "Stage 6b: Read-Only Post-Patch Recheck",
+                        prompts.stage6b_readonly_recheck_prompt(
+                            patch_diff, lang=cfg.prompt_language
+                        ),
+                        timeout=STAGE_TIMEOUTS["stage6b"],
+                        **_role_runner_kwargs("goldfish", cfg, live_models),
+                    )
+                    meta.record(res6b)
+                    changed_6b, _, _ = sandbox_guard.measure_patch_impact(sandbox_root, pre_6b)
+                    v6b = sandbox_guard.verify_invariants(sandbox_root, restore=True)
+                    recheck_ok = (
+                        _has_final_marker(res6b.output, "[STATUS: VERIFIED]")
+                        and not changed_6b
+                        and not v6b
+                    )
+                    review_out = f"{review_out}\n\n---\n## Stage 6b Read-Only Recheck\n{res6b.output}"
+                    if not recheck_ok:
+                        verified = False
+                        meta.note = "NEEDS_REVIEW (Stage 6b recheck rejected)"
+                    else:
+                        meta.note = f"VERIFIED (patch {changed_lines} lines + Stage 6b OK)"
+                else:
+                    meta.note = f"VERIFIED (surgical patch {changed_lines} lines + tests OK)"
+            else:
+                meta.note = "VERIFIED (clean read-only pass)"
+        else:
+            meta.note = "NEEDS_REVIEW"
+
+        state["stage6_output"] = review_out
+        state["stage6_verified"] = verified
         if verified:
             status_tracker.mark_all_milestones(state, "done", note="Final review verified")
-    return state["stage6_output"]
+
+    return state["stage6_output"], bool(state["stage6_verified"])
 
 
 def run_pipeline(outer_drop_dir: Path, cfg: PipelineConfig, *, fresh: bool = False) -> None:
@@ -547,38 +704,53 @@ def run_pipeline(outer_drop_dir: Path, cfg: PipelineConfig, *, fresh: bool = Fal
     state, excluded_pdfs = _init_or_resume_sandbox(
         outer_drop_dir, sandbox_root, spec_kind, spec_files, cfg, fresh=fresh
     )
+    live_models = _load_live_models_from_sandbox(sandbox_root)
 
     try:
         _run_plan_stage(
             state,
             sandbox_root,
             cfg,
+            live_models,
             "stage1",
+            "plan",
             "Stage 1",
-            "Stage 1: Planning & Dynamic Model Selection",
+            "Stage 1: Planning & Spec Contract",
             prompts.stage1_plan_prompt(cfg.archive_routes.keys(), lang=cfg.prompt_language),
-            "high",
-        )
-        _run_plan_stage(
-            state,
-            sandbox_root,
-            cfg,
-            "stage2",
-            "Stage 2",
-            "Stage 2: Stateless Plan & Structure Audit",
-            prompts.stage2_audit_plan_prompt(lang=cfg.prompt_language),
-            "medium",
         )
 
         plan = prep.load_plan_json(sandbox_root / "_PLAN.json")
-        _run_stage4(state, sandbox_root, plan, cfg)
-        _run_stage5(state, sandbox_root, plan, cfg)
-        review_out = _run_stage6(state, sandbox_root, plan, cfg)
+        if _should_skip_stage2(plan, cfg):
+            if state["stages"].get("stage2", {}).get("status") not in {"done", "skipped"}:
+                status_tracker.mark_stage(
+                    state, "stage2", "skipped", note="SIMPLE + SINGLE_STRONG"
+                )
+                status_tracker.append_timeline(
+                    state, "Stage 2 skipped automatically (SIMPLE + SINGLE_STRONG)"
+                )
+                status_tracker.save_status(sandbox_root, state)
+                print("[SKIP] [Stage 2] SIMPLE + SINGLE_STRONG task; skipping plan audit.", flush=True)
+        else:
+            _run_plan_stage(
+                state,
+                sandbox_root,
+                cfg,
+                live_models,
+                "stage2",
+                "audit_plan",
+                "Stage 2",
+                "Stage 2: Stateless Plan & Structure Audit",
+                prompts.stage2_audit_plan_prompt(lang=cfg.prompt_language),
+            )
+            plan = prep.load_plan_json(sandbox_root / "_PLAN.json")
+
+        _run_stage4(state, sandbox_root, plan, cfg, live_models)
+        _run_stage5(state, sandbox_root, plan, cfg, live_models)
+        review_out, verified = _run_stage6(state, sandbox_root, plan, cfg, live_models)
     except _StageFailed:
         return
 
     timing_summary = status_tracker.format_timing_summary(state)
-    verified = "[STATUS: VERIFIED]" in review_out
     state["overall_status"] = "VERIFIED" if verified else "NEEDS_REVIEW"
     status_tracker.save_status(sandbox_root, state)
 
@@ -653,9 +825,7 @@ def run_doctor(config_path: Path | None = None, lang_override: str | None = None
         print("          -> Copy template: cp config.example.yaml config.yaml")
         cfg = _apply_lang_override(load_config(target_cfg, warn_missing=False), lang_override)
         if lang_override:
-            print(
-                f"          CLI language override: prompt_language={cfg.prompt_language}"
-            )
+            print(f"          CLI language override: prompt_language={cfg.prompt_language}")
     else:
         try:
             cfg = _apply_lang_override(load_config(target_cfg, warn_missing=False), lang_override)
@@ -729,7 +899,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--doctor",
         action="store_true",
-        help="Check config.yaml, agy CLI, Goldfish skill, and local build/test tools then exit.",
+        help="Check config.yaml, agy CLI, Goldfish skill, local tools, and model routing preview then exit.",
     )
     parser.add_argument(
         "--config",

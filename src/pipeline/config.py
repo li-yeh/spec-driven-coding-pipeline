@@ -16,11 +16,13 @@ CONTROL_FILES: set[str] = {
     "_PLAN.json",
     "_STATUS.md",
     "_STATE.json",
+    "_CHANGE_DIFF.patch",
 }
 
-# Isolated scratch directory for Stage 5/6 temporary test harnesses and build outputs
+# Isolated scratch directories for Stage 5/6 temporary tests and sandbox_guard baseline
 TEMP_DIRS: set[str] = {
     "_ai_tmp",
+    "_ai_guard",
 }
 
 # Filename prefix for rendered PDF visual pages
@@ -34,6 +36,19 @@ DEFAULT_DOMAIN = "GENERAL"
 DEFAULT_PROMPT_LANGUAGE = "en"
 DEFAULT_PDF_RENDER_DPI = 120
 DEFAULT_MAX_VISUAL_PAGES = 8
+DEFAULT_MAX_GOLDFISH_PATCH_LINES = 30
+
+DEFAULT_PROTECTED_GLOBS: tuple[str, ...] = (
+    "*_tb.*",
+    "tb_*.*",
+    "tb.*",
+    "test_*.*",
+    "*_test.*",
+    "*.mem",
+    "*.dat",
+    "*.golden",
+    "*.xdc",
+)
 
 DEFAULT_PREFERRED_FAMILIES: tuple[str, ...] = ("pro", "neon", "hydrogen", "flash")
 
@@ -120,6 +135,10 @@ class PipelineConfig:
     max_visual_pages: int = DEFAULT_MAX_VISUAL_PAGES
     model_policy: ModelPolicy = field(default_factory=ModelPolicy)
     model_routing: dict[str, StageModelRoute] = field(default_factory=default_model_routing)
+    always_audit_plan: bool = False
+    protected_globs: tuple[str, ...] = DEFAULT_PROTECTED_GLOBS
+    max_goldfish_patch_lines: int = DEFAULT_MAX_GOLDFISH_PATCH_LINES
+    strict_post_patch_recheck: bool = False
     config_path: Path | None = None
     loaded_from_file: bool = False
 
@@ -238,13 +257,15 @@ def validate_config_data(data: Any) -> dict[str, Any]:
             if not isinstance(target, str) or not target.strip():
                 raise ValueError(f"Path for 'archive_routes.{domain}' must be a non-empty string.")
 
-    if "prefer_google_models" in data and not isinstance(data["prefer_google_models"], bool):
-        raise ValueError("Config field 'prefer_google_models' must be a boolean (true/false).")
+    for bkey in ("prefer_google_models", "always_audit_plan", "strict_post_patch_recheck"):
+        if bkey in data and not isinstance(data[bkey], bool):
+            raise ValueError(f"Config field '{bkey}' must be a boolean (true/false).")
 
     if "extra_tool_dirs" in data:
-        dirs = data["extra_tool_dirs"]
-        if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip() for d in dirs):
-            raise ValueError("Config field 'extra_tool_dirs' must be a list of non-empty strings.")
+        _validate_str_list(data["extra_tool_dirs"], "extra_tool_dirs")
+
+    if "protected_globs" in data:
+        _validate_str_list(data["protected_globs"], "protected_globs")
 
     if "pdf_render_dpi" in data:
         dpi = data["pdf_render_dpi"]
@@ -255,6 +276,11 @@ def validate_config_data(data: Any) -> dict[str, Any]:
         max_pages = data["max_visual_pages"]
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 0:
             raise ValueError("Config field 'max_visual_pages' must be a non-negative integer.")
+
+    if "max_goldfish_patch_lines" in data:
+        max_lines = data["max_goldfish_patch_lines"]
+        if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 0:
+            raise ValueError("Config field 'max_goldfish_patch_lines' must be a non-negative integer.")
 
     if "model_policy" in data:
         _validate_model_policy(data["model_policy"])
@@ -328,6 +354,10 @@ def _build_default_config(base_dir: Path, config_path: Path) -> PipelineConfig:
         max_visual_pages=DEFAULT_MAX_VISUAL_PAGES,
         model_policy=ModelPolicy(),
         model_routing=default_model_routing(),
+        always_audit_plan=False,
+        protected_globs=DEFAULT_PROTECTED_GLOBS,
+        max_goldfish_patch_lines=DEFAULT_MAX_GOLDFISH_PATCH_LINES,
+        strict_post_patch_recheck=False,
         config_path=config_path,
         loaded_from_file=False,
     )
@@ -373,6 +403,9 @@ def load_config(
     )
     policy = _parse_model_policy(data)
     routing = _parse_model_routing(data)
+    protected_globs = tuple(
+        g.strip() for g in data.get("protected_globs", DEFAULT_PROTECTED_GLOBS)
+    )
 
     return PipelineConfig(
         watch_dir=_resolve_path(data.get("watch_dir", DEFAULT_WATCH_DIR), base_dir),
@@ -390,6 +423,12 @@ def load_config(
         max_visual_pages=data.get("max_visual_pages", DEFAULT_MAX_VISUAL_PAGES),
         model_policy=policy,
         model_routing=routing,
+        always_audit_plan=data.get("always_audit_plan", False),
+        protected_globs=protected_globs,
+        max_goldfish_patch_lines=data.get(
+            "max_goldfish_patch_lines", DEFAULT_MAX_GOLDFISH_PATCH_LINES
+        ),
+        strict_post_patch_recheck=data.get("strict_post_patch_recheck", False),
         config_path=target.resolve(),
         loaded_from_file=True,
     )

@@ -215,7 +215,7 @@ def test_stage5_round2_resume_and_fresh_override(
     r2_fail["flag"] = True
     called_steps.clear()
     pipeline_main.run_pipeline(task_dir, cfg, fresh=True)
-    assert "Stage 1: Planning & Dynamic Model Selection" in called_steps
+    assert "Stage 1: Planning & Spec Contract" in called_steps
     assert "Stage 5 (Round 1): Local Build & Verification" in called_steps
 
     # Run 3 with fresh=False: skips Stage 1/2/4 and Stage 5 Round 1, resumes at Round 2
@@ -265,3 +265,122 @@ archive_routes:
     assert rc == 0
     assert (tmp_path / "archive" / "general" / "md_demo" / "AI_FINAL_REVIEW.md").is_file()
     assert (tmp_path / "processed_drops" / "md_demo").is_dir()
+
+
+def test_simple_single_strong_skips_stage2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config(tmp_path)
+    md_pkg = cfg.watch_dir / "simple_task"
+    md_pkg.mkdir(parents=True)
+    (md_pkg / "spec.md").write_text("# Simple Spec\n", encoding="utf-8")
+
+    called_steps: list[str] = []
+
+    def fake_detailed(cwd: Path, step_name: str, prompt: str, **kwargs) -> agy_runner.AgyRunResult:
+        called_steps.append(step_name)
+        if "Stage 1" in step_name:
+            plan = _sample_plan("SINGLE_STRONG")
+            plan["complexity"] = "SIMPLE"
+            (cwd / "_PLAN.json").write_text(json.dumps(plan), encoding="utf-8")
+        if "Stage 5" in step_name:
+            return agy_runner.AgyRunResult(output="[TESTS: PASSED]", model_used="auto", elapsed_sec=0.1)
+        if "Stage 6" in step_name:
+            return agy_runner.AgyRunResult(output="[STATUS: VERIFIED]", model_used="auto", elapsed_sec=0.1)
+        return agy_runner.AgyRunResult(output="OK", model_used="auto", elapsed_sec=0.1)
+
+    monkeypatch.setattr(prep, "wait_until_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(agy_runner, "fetch_live_models", lambda **kw: "gemini-4-neon-high")
+    monkeypatch.setattr(agy_runner, "run_agy_detailed", fake_detailed)
+
+    pipeline_main.run_pipeline(md_pkg, cfg)
+    assert not any("Stage 2" in s for s in called_steps)
+    assert (cfg.archive_routes["GENERAL"] / "simple_task" / "AI_FINAL_REVIEW.md").is_file()
+
+
+def test_strict_final_marker_and_stage6_large_patch_triggers_stage6b(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert pipeline_main._has_final_marker("All ok\n[STATUS: VERIFIED]\n", "[STATUS: VERIFIED]") is True
+    assert (
+        pipeline_main._has_final_marker("Cannot emit [STATUS: VERIFIED] due to bug.", "[STATUS: VERIFIED]")
+        is False
+    )
+
+    cfg = _make_config(tmp_path)
+    cfg = PipelineConfig(
+        watch_dir=cfg.watch_dir,
+        sandbox_dir=cfg.sandbox_dir,
+        processed_dir=cfg.processed_dir,
+        needs_review_dir=cfg.needs_review_dir,
+        archive_routes=cfg.archive_routes,
+        max_goldfish_patch_lines=2,  # Low threshold so a 4-line patch triggers Stage 6b
+    )
+    md_pkg = cfg.watch_dir / "patch_demo"
+    md_pkg.mkdir(parents=True)
+    (md_pkg / "spec.md").write_text("# Spec\n", encoding="utf-8")
+    (md_pkg / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    called_steps: list[str] = []
+
+    def fake_detailed(cwd: Path, step_name: str, prompt: str, **kwargs) -> agy_runner.AgyRunResult:
+        called_steps.append(step_name)
+        if "Stage 1" in step_name or "Stage 2" in step_name:
+            plan = _sample_plan("SINGLE_STRONG")
+            plan["complexity"] = "STANDARD"
+            plan["test_command"] = "python -c \"print('ok')\""
+            (cwd / "_PLAN.json").write_text(json.dumps(plan), encoding="utf-8")
+        elif "Stage 5" in step_name:
+            return agy_runner.AgyRunResult(output="[TESTS: PASSED]", model_used="auto", elapsed_sec=0.1)
+        elif "Stage 6:" in step_name:
+            # Goldfish modifies 4 lines (> max_goldfish_patch_lines=2)
+            (cwd / "app.py").write_text("x = 1\ny = 2\nz = 3\nw = 4\n", encoding="utf-8")
+            return agy_runner.AgyRunResult(output="Fixed.\n[STATUS: VERIFIED]", model_used="auto", elapsed_sec=0.1)
+        elif "Stage 6b" in step_name:
+            return agy_runner.AgyRunResult(output="Recheck OK.\n[STATUS: VERIFIED]", model_used="auto", elapsed_sec=0.1)
+        return agy_runner.AgyRunResult(output="OK", model_used="auto", elapsed_sec=0.1)
+
+    monkeypatch.setattr(prep, "wait_until_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(agy_runner, "fetch_live_models", lambda **kw: "gemini-4-neon-high")
+    monkeypatch.setattr(agy_runner, "run_agy_detailed", fake_detailed)
+    monkeypatch.setattr(pipeline_main, "_run_verification_command", lambda *a, **kw: (True, "ok"))
+
+    pipeline_main.run_pipeline(md_pkg, cfg)
+    assert any("Stage 6b" in s for s in called_steps)
+    assert (cfg.archive_routes["GENERAL"] / "patch_demo" / "AI_FINAL_REVIEW.md").is_file()
+
+
+def test_stage6_guard_violation_restores_tb_and_blocks_verified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config(tmp_path)
+    md_pkg = cfg.watch_dir / "tb_guard_demo"
+    md_pkg.mkdir(parents=True)
+    (md_pkg / "spec.md").write_text("# Spec\n", encoding="utf-8")
+    (md_pkg / "top_tb.v").write_text("module top_tb; endmodule\n", encoding="utf-8")
+
+    def fake_detailed(cwd: Path, step_name: str, prompt: str, **kwargs) -> agy_runner.AgyRunResult:
+        if "Stage 1" in step_name:
+            plan = _sample_plan("SINGLE_STRONG")
+            plan["complexity"] = "SIMPLE"
+            (cwd / "_PLAN.json").write_text(json.dumps(plan), encoding="utf-8")
+        elif "Stage 5" in step_name:
+            return agy_runner.AgyRunResult(output="[TESTS: PASSED]", model_used="auto", elapsed_sec=0.1)
+        elif "Stage 6:" in step_name:
+            # Stage 6 illicitly tampers with protected testbench
+            (cwd / "top_tb.v").write_text("module top_tb; /* hacked */ endmodule\n", encoding="utf-8")
+            return agy_runner.AgyRunResult(output="[STATUS: VERIFIED]", model_used="auto", elapsed_sec=0.1)
+        return agy_runner.AgyRunResult(output="OK", model_used="auto", elapsed_sec=0.1)
+
+    monkeypatch.setattr(prep, "wait_until_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(agy_runner, "fetch_live_models", lambda **kw: "gemini-4-neon-high")
+    monkeypatch.setattr(agy_runner, "run_agy_detailed", fake_detailed)
+
+    pipeline_main.run_pipeline(md_pkg, cfg)
+    quarantined = cfg.needs_review_dir / "tb_guard_demo"
+    assert quarantined.is_dir()
+    assert (quarantined / "top_tb.v").read_text(encoding="utf-8") == "module top_tb; endmodule\n"
+    assert "SANDBOX GUARD" in (quarantined / "AI_FINAL_REVIEW.md").read_text(encoding="utf-8")
