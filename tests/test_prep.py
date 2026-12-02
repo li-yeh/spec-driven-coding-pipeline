@@ -184,3 +184,18 @@ def test_extract_and_simplify_pdf_visual_detection_with_fitz(tmp_path: Path) -> 
     )
     assert len(list(out_dir_cap.glob("*.png"))) == 1
     assert "skipped by visual budget" in capped
+
+
+def test_detect_local_tools_covers_multi_language_toolchains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = {"uv", "node", "pnpm", "cargo", "go", "javac", "dotnet"}
+    assert expected.issubset(set(prep.LOCAL_CLI_TOOLS))
+
+    monkeypatch.setattr(
+        prep.shutil,
+        "which",
+        lambda tool, path=None: f"/usr/bin/{tool}" if tool in {"python", "uv", "node", "cargo", "go"} else None,
+    )
+    detected = prep.detect_local_tools().splitlines()
+    assert detected == ["python", "uv", "node", "cargo", "go"]
