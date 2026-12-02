@@ -35,6 +35,20 @@ DEFAULT_PROMPT_LANGUAGE = "en"
 DEFAULT_PDF_RENDER_DPI = 120
 DEFAULT_MAX_VISUAL_PAGES = 8
 
+DEFAULT_PREFERRED_FAMILIES: tuple[str, ...] = ("pro", "neon", "hydrogen", "flash")
+
+VALID_ROUTING_EFFORTS: set[str] = {"low", "medium", "high", "xhigh", "max"}
+
+DEFAULT_STAGE_EFFORTS: dict[str, str] = {
+    "plan": "high",
+    "audit_plan": "medium",
+    "implement": "high",
+    "batch_worker": "medium",
+    "debug": "medium",
+    "debug_escalation": "high",
+    "goldfish": "high",
+}
+
 SUPPORTED_PROMPT_LANGUAGES: dict[str, str] = {
     "en": "en",
     "en-us": "en",
@@ -64,6 +78,32 @@ def normalize_prompt_language(raw: str) -> str:
 
 
 @dataclass(frozen=True)
+class ModelPolicy:
+    """Deterministic model selection and quota-protection policy."""
+
+    prefer_google_models: bool = True
+    strict_google_models: bool = False
+    allow_patterns: tuple[str, ...] = ("gemini-*",)
+    deny_patterns: tuple[str, ...] = ()
+    preferred_families: tuple[str, ...] = DEFAULT_PREFERRED_FAMILIES
+
+
+@dataclass(frozen=True)
+class StageModelRoute:
+    """Per-stage ordered model candidates and fallback effort level."""
+
+    models: tuple[str, ...] = ("auto",)
+    effort: str = "high"
+
+
+def default_model_routing() -> dict[str, StageModelRoute]:
+    return {
+        role: StageModelRoute(models=("auto",), effort=effort)
+        for role, effort in DEFAULT_STAGE_EFFORTS.items()
+    }
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Runtime paths and behavioral configuration for the pipeline."""
 
@@ -78,6 +118,8 @@ class PipelineConfig:
     extra_tool_dirs: list[Path] = field(default_factory=list)
     pdf_render_dpi: int = DEFAULT_PDF_RENDER_DPI
     max_visual_pages: int = DEFAULT_MAX_VISUAL_PAGES
+    model_policy: ModelPolicy = field(default_factory=ModelPolicy)
+    model_routing: dict[str, StageModelRoute] = field(default_factory=default_model_routing)
     config_path: Path | None = None
     loaded_from_file: bool = False
 
@@ -118,6 +160,53 @@ def _resolve_path(raw: str, base_dir: Path) -> Path:
     if not p.is_absolute():
         p = base_dir / p
     return p.resolve()
+
+
+def _validate_str_list(val: Any, field_name: str, *, allow_empty: bool = True) -> None:
+    if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+        raise ValueError(f"Config field '{field_name}' must be a list of non-empty strings.")
+    if not allow_empty and not val:
+        raise ValueError(f"Config field '{field_name}' must not be empty.")
+
+
+def _validate_model_policy(policy: Any) -> None:
+    if not isinstance(policy, dict):
+        raise ValueError("Config field 'model_policy' must be a YAML mapping.")
+    for bkey in ("prefer_google_models", "strict_google_models"):
+        if bkey in policy and not isinstance(policy[bkey], bool):
+            raise ValueError(f"Config field 'model_policy.{bkey}' must be a boolean (true/false).")
+    for lkey in ("allow_patterns", "deny_patterns", "preferred_families"):
+        if lkey in policy:
+            _validate_str_list(policy[lkey], f"model_policy.{lkey}")
+
+
+def _validate_model_routing(routing: Any) -> None:
+    if not isinstance(routing, dict):
+        raise ValueError("Config field 'model_routing' must be a YAML mapping.")
+    for role, entry in routing.items():
+        if not isinstance(role, str) or not role.strip():
+            raise ValueError("Keys in 'model_routing' must be non-empty strings.")
+        if isinstance(entry, str):
+            if not entry.strip():
+                raise ValueError(f"Config field 'model_routing.{role}' must be a non-empty string.")
+        elif isinstance(entry, list):
+            _validate_str_list(entry, f"model_routing.{role}", allow_empty=False)
+        elif isinstance(entry, dict):
+            if "models" in entry:
+                _validate_str_list(entry["models"], f"model_routing.{role}.models", allow_empty=False)
+            if "model" in entry:
+                if not isinstance(entry["model"], str) or not entry["model"].strip():
+                    raise ValueError(f"Config field 'model_routing.{role}.model' must be a non-empty string.")
+            if "effort" in entry:
+                eff = entry["effort"]
+                if not isinstance(eff, str) or eff.strip().lower() not in VALID_ROUTING_EFFORTS:
+                    raise ValueError(
+                        f"Config field 'model_routing.{role}.effort' must be one of {sorted(VALID_ROUTING_EFFORTS)}."
+                    )
+        else:
+            raise ValueError(
+                f"Config field 'model_routing.{role}' must be a string, list of strings, or mapping."
+            )
 
 
 def validate_config_data(data: Any) -> dict[str, Any]:
@@ -167,7 +256,58 @@ def validate_config_data(data: Any) -> dict[str, Any]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 0:
             raise ValueError("Config field 'max_visual_pages' must be a non-negative integer.")
 
+    if "model_policy" in data:
+        _validate_model_policy(data["model_policy"])
+
+    if "model_routing" in data:
+        _validate_model_routing(data["model_routing"])
+
     return data
+
+
+def _parse_model_policy(data: dict[str, Any]) -> ModelPolicy:
+    raw = data.get("model_policy") or {}
+    prefer_google = raw.get("prefer_google_models", data.get("prefer_google_models", True))
+    strict_google = raw.get("strict_google_models", False)
+    if "allow_patterns" in raw:
+        allow_patterns = tuple(p.strip() for p in raw["allow_patterns"])
+    else:
+        allow_patterns = ("gemini-*",) if prefer_google else ("*",)
+    deny_patterns = tuple(p.strip() for p in raw.get("deny_patterns", ()))
+    preferred_families = tuple(
+        f.strip().lower() for f in raw.get("preferred_families", DEFAULT_PREFERRED_FAMILIES)
+    )
+    return ModelPolicy(
+        prefer_google_models=prefer_google,
+        strict_google_models=strict_google,
+        allow_patterns=allow_patterns,
+        deny_patterns=deny_patterns,
+        preferred_families=preferred_families,
+    )
+
+
+def _parse_model_routing(data: dict[str, Any]) -> dict[str, StageModelRoute]:
+    routing = default_model_routing()
+    raw = data.get("model_routing") or {}
+    for role, entry in raw.items():
+        default_eff = DEFAULT_STAGE_EFFORTS.get(role, "medium")
+        if isinstance(entry, str):
+            routing[role] = StageModelRoute(models=(entry.strip(),), effort=default_eff)
+        elif isinstance(entry, list):
+            routing[role] = StageModelRoute(
+                models=tuple(m.strip() for m in entry),
+                effort=default_eff,
+            )
+        elif isinstance(entry, dict):
+            if "models" in entry:
+                models = tuple(m.strip() for m in entry["models"])
+            elif "model" in entry:
+                models = (entry["model"].strip(),)
+            else:
+                models = ("auto",)
+            eff = entry.get("effort", default_eff).strip().lower()
+            routing[role] = StageModelRoute(models=models, effort=eff)
+    return routing
 
 
 def _build_default_config(base_dir: Path, config_path: Path) -> PipelineConfig:
@@ -186,6 +326,8 @@ def _build_default_config(base_dir: Path, config_path: Path) -> PipelineConfig:
         extra_tool_dirs=[],
         pdf_render_dpi=DEFAULT_PDF_RENDER_DPI,
         max_visual_pages=DEFAULT_MAX_VISUAL_PAGES,
+        model_policy=ModelPolicy(),
+        model_routing=default_model_routing(),
         config_path=config_path,
         loaded_from_file=False,
     )
@@ -229,6 +371,8 @@ def load_config(
     prompt_language = normalize_prompt_language(
         data.get("prompt_language", DEFAULT_PROMPT_LANGUAGE)
     )
+    policy = _parse_model_policy(data)
+    routing = _parse_model_routing(data)
 
     return PipelineConfig(
         watch_dir=_resolve_path(data.get("watch_dir", DEFAULT_WATCH_DIR), base_dir),
@@ -240,10 +384,12 @@ def load_config(
         archive_routes=archive_routes,
         default_domain=data.get("default_domain", DEFAULT_DOMAIN),
         prompt_language=prompt_language,
-        prefer_google_models=data.get("prefer_google_models", True),
+        prefer_google_models=policy.prefer_google_models,
         extra_tool_dirs=extra_tool_dirs,
         pdf_render_dpi=data.get("pdf_render_dpi", DEFAULT_PDF_RENDER_DPI),
         max_visual_pages=data.get("max_visual_pages", DEFAULT_MAX_VISUAL_PAGES),
+        model_policy=policy,
+        model_routing=routing,
         config_path=target.resolve(),
         loaded_from_file=True,
     )

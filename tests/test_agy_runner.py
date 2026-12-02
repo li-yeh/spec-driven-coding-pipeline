@@ -203,3 +203,83 @@ def test_run_agy_wrapper_passes_extra_tool_dirs(
     )
     assert out == "WRAPPED_OK"
     assert captured_dirs == [[custom_dir]]
+
+
+def test_model_policy_excludes_denied_and_ranks_preferred_families() -> None:
+    from pipeline.config import ModelPolicy, StageModelRoute
+
+    live = [
+        "claude-sonnet-4",
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-high",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-3.8-flash-medium",
+    ]
+    policy = ModelPolicy(
+        prefer_google_models=True,
+        strict_google_models=True,
+        allow_patterns=("gemini-*",),
+        deny_patterns=("*carbon*",),
+        preferred_families=("neon", "hydrogen", "flash"),
+    )
+
+    filtered = agy_runner.filter_models_by_policy(live, policy)
+    assert "claude-sonnet-4" not in filtered
+    assert "gemini-4-carbon-high" not in filtered
+    assert "gemini-4-neon-xhigh" in filtered
+
+    goldfish_cands, _ = agy_runner.resolve_stage_candidates(
+        "goldfish", StageModelRoute(models=("auto",), effort="high"), live, policy
+    )
+    assert goldfish_cands[0] == "gemini-4-neon-xhigh"
+    assert all("carbon" not in m for m in goldfish_cands)
+
+    explicit_cands, _ = agy_runner.resolve_stage_candidates(
+        "implement",
+        StageModelRoute(models=("gemini-4-carbon-high", "gemini-4-hydrogen-high"), effort="high"),
+        live,
+        policy,
+    )
+    assert explicit_cands == ["gemini-4-hydrogen-high"]
+
+
+def test_strict_google_models_aborts_instead_of_falling_back_to_auto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pipeline.config import ModelPolicy
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_stream(
+        cmd: list[str],
+        cwd: Path,
+        step_name: str,
+        heartbeat_sec: float = 15.0,
+        extra_tool_dirs: list[Path] | None = None,
+    ) -> tuple[int, str, str, int, float]:
+        seen_cmds.append(cmd)
+        return 1, "", "model unavailable", 0, 0.1
+
+    monkeypatch.setattr(agy_runner, "_run_streaming_once", fake_stream)
+    policy = ModelPolicy(
+        prefer_google_models=True,
+        strict_google_models=True,
+        allow_patterns=("gemini-*",),
+        deny_patterns=("*carbon*",),
+    )
+
+    with pytest.raises(RuntimeError):
+        agy_runner.run_agy_detailed(
+            tmp_path,
+            "Strict Test",
+            "prompt",
+            model_candidates=["gemini-4-neon-high", "gemini-4-hydrogen-high"],
+            effort="high",
+            model_policy=policy,
+        )
+
+    assert len(seen_cmds) == 2
+    assert all("--model" in c for c in seen_cmds)
+    assert all("--effort" not in c for c in seen_cmds)
