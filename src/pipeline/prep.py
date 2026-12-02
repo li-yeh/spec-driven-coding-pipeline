@@ -16,9 +16,17 @@ from pipeline.config import CONTROL_FILES, SPEC_PAGE_PREFIX, TEMP_DIRS
 
 # Candidate local CLI compilers, simulators, linters, and test runners probed in Stage 0/5
 LOCAL_CLI_TOOLS: list[str] = [
+    # Hardware / RTL
     "iverilog", "vvp", "verilator",
-    "gcc", "g++", "make", "cmake",
-    "python", "pytest", "ruff", "mypy",
+    # C / C++
+    "gcc", "g++", "clang", "clang++", "make", "cmake", "ninja",
+    # Python
+    "python", "python3", "uv", "pytest", "ruff", "mypy",
+    # JavaScript / TypeScript
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "tsc",
+    # Rust / Go / Java / .NET
+    "cargo", "rustc", "go", "javac", "java", "mvn", "gradle", "dotnet",
+    # Containers / Shell environments
     "wsl", "docker",
 ]
 
