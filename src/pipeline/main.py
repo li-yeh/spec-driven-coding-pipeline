@@ -15,9 +15,11 @@ from watchdog.observers import Observer
 from pipeline import agy_runner, prep, prompts, status_tracker
 from pipeline.config import (
     CONTROL_FILES,
+    DEFAULT_STAGE_EFFORTS,
     SPEC_PAGE_PREFIX,
     TEMP_DIRS,
     PipelineConfig,
+    StageModelRoute,
     load_config,
     normalize_prompt_language,
     resolve_config_path,
@@ -158,10 +160,41 @@ def _stage_scope(
         status_tracker.save_status(sandbox_root, state)
 
 
+def _load_live_models_from_sandbox(sandbox_root: Path) -> list[str]:
+    models_path = sandbox_root / "_AVAILABLE_MODELS.txt"
+    if not models_path.is_file():
+        return []
+    return agy_runner.parse_live_model_ids(models_path.read_text(encoding="utf-8"))
+
+
+def _role_runner_kwargs(
+    role: str,
+    cfg: PipelineConfig,
+    live_models: Sequence[str],
+) -> dict[str, Any]:
+    """Build deterministic model_candidates / effort / policy kwargs for a pipeline role."""
+    route = cfg.model_routing.get(role) or StageModelRoute(
+        models=("auto",), effort=DEFAULT_STAGE_EFFORTS.get(role, "medium")
+    )
+    explicit_candidates, effort = agy_runner.resolve_stage_candidates(
+        role, route, live_models, cfg.model_policy
+    )
+    kwargs: dict[str, Any] = {
+        "effort": effort,
+        "prefer_google_models": cfg.model_policy.prefer_google_models,
+        "extra_tool_dirs": cfg.extra_tool_dirs,
+        "model_policy": cfg.model_policy,
+    }
+    if explicit_candidates:
+        kwargs["model_candidates"] = explicit_candidates
+    return kwargs
+
+
 def _runner_opts(cfg: PipelineConfig) -> dict[str, Any]:
     return {
-        "prefer_google_models": cfg.prefer_google_models,
+        "prefer_google_models": cfg.model_policy.prefer_google_models,
         "extra_tool_dirs": cfg.extra_tool_dirs,
+        "model_policy": cfg.model_policy,
     }
 
 
@@ -250,7 +283,10 @@ def _init_or_resume_sandbox(
         prep.detect_local_tools(cfg.extra_tool_dirs), encoding="utf-8"
     )
     (sandbox_root / "_AVAILABLE_MODELS.txt").write_text(
-        agy_runner.fetch_live_models(prefer_google_models=cfg.prefer_google_models),
+        agy_runner.fetch_live_models(
+            prefer_google_models=cfg.model_policy.prefer_google_models,
+            policy=cfg.model_policy,
+        ),
         encoding="utf-8",
     )
 
@@ -608,21 +644,21 @@ def run_doctor(config_path: Path | None = None, lang_override: str | None = None
     print("Spec-Driven Autonomous Coding Pipeline — Environment Doctor")
     print("=" * 64)
 
-    extra_tool_dirs: list[Path] = []
+    cfg: PipelineConfig | None = None
 
     # 1. Check config.yaml presence and YAML/schema validity
     target_cfg = resolve_config_path(config_path)
     if not target_cfg.is_file():
         print(f"[MISSING] config.yaml: Not found ({target_cfg})")
         print("          -> Copy template: cp config.example.yaml config.yaml")
+        cfg = _apply_lang_override(load_config(target_cfg, warn_missing=False), lang_override)
         if lang_override:
             print(
-                f"          CLI language override: prompt_language={normalize_prompt_language(lang_override)}"
+                f"          CLI language override: prompt_language={cfg.prompt_language}"
             )
     else:
         try:
             cfg = _apply_lang_override(load_config(target_cfg, warn_missing=False), lang_override)
-            extra_tool_dirs = cfg.extra_tool_dirs
             print(f"[OK]      config.yaml: Valid ({cfg.config_path})")
             print(
                 f"          watch_dir={cfg.watch_dir} | sandbox_dir={cfg.sandbox_dir} | "
@@ -648,12 +684,38 @@ def run_doctor(config_path: Path | None = None, lang_override: str | None = None
         print("          -> Copy template from: skills/goldfish-review/SKILL.md")
 
     # 4. Probe locally installed build/test tools
+    extra_tool_dirs = cfg.extra_tool_dirs if cfg is not None else []
     tools_output = prep.detect_local_tools(extra_tool_dirs)
     if tools_output.startswith("("):
         print(f"[MISSING] Local build/test tools: {tools_output}")
     else:
         tools_inline = ", ".join(tools_output.splitlines())
         print(f"[OK]      Local tools detected: {tools_inline}")
+
+    # 5. Preview effective per-stage model routing when agy and config are available
+    if cfg is not None:
+        policy = cfg.model_policy
+        print(
+            f"[INFO]    model_policy: prefer_google={policy.prefer_google_models} | "
+            f"strict_google={policy.strict_google_models} | "
+            f"deny={list(policy.deny_patterns) or 'none'}"
+        )
+        if agy_path:
+            raw_models = agy_runner.fetch_live_models(
+                prefer_google_models=policy.prefer_google_models,
+                policy=policy,
+            )
+            live_models = agy_runner.parse_live_model_ids(raw_models)
+            if live_models:
+                print(f"[OK]      Eligible live models ({len(live_models)}): {', '.join(live_models[:6])}")
+                for role in DEFAULT_STAGE_EFFORTS:
+                    route = cfg.model_routing.get(role) or StageModelRoute()
+                    cands, eff = agy_runner.resolve_stage_candidates(role, route, live_models, policy)
+                    fallback = "abort (strict)" if policy.strict_google_models else f"auto (effort={eff})"
+                    chain = " -> ".join(cands + [fallback]) if cands else fallback
+                    print(f"          route[{role}]: {chain}")
+            else:
+                print("[WARN]    No eligible live models returned by `agy models`.")
 
     print("=" * 64)
     return 0

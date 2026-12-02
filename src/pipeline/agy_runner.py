@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,6 +13,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, TextIO
+
+from pipeline.config import ModelPolicy, StageModelRoute
 
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 PREFER_GOOGLE_MODELS = True  # Prefer Google (gemini-*) models by default to preserve third-party quota
@@ -61,6 +66,150 @@ def _agy_bin() -> str:
 
 def _is_google_model(model_id: str) -> bool:
     return model_id.lower().startswith("gemini-")
+
+
+def parse_live_model_ids(raw_models_text: str) -> list[str]:
+    """Extract clean model IDs from fetch_live_models() text output."""
+    result: list[str] = []
+    for ln in raw_models_text.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("("):
+            continue
+        result.append(s)
+    return result
+
+
+def is_model_allowed(model_id: str, policy: ModelPolicy) -> bool:
+    """Check whether a model ID satisfies allow_patterns and is not blocked by deny_patterns."""
+    lower = model_id.strip().lower()
+    if not lower:
+        return False
+    if policy.deny_patterns and any(fnmatch.fnmatch(lower, p.lower()) for p in policy.deny_patterns):
+        return False
+    if policy.allow_patterns:
+        return any(fnmatch.fnmatch(lower, p.lower()) for p in policy.allow_patterns)
+    if policy.prefer_google_models:
+        return _is_google_model(lower)
+    return True
+
+
+def filter_models_by_policy(model_ids: Sequence[str], policy: ModelPolicy) -> list[str]:
+    """Filter model IDs according to ModelPolicy allow/deny patterns."""
+    return [m for m in model_ids if is_model_allowed(m, policy)]
+
+
+def _extract_version_tuple(model_id: str) -> tuple[int, int]:
+    match = re.search(r"gemini-(\d+)(?:\.(\d+))?", model_id.lower())
+    if not match:
+        return (0, 0)
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    return (major, minor)
+
+
+def _rank_models_for_role(
+    model_ids: Sequence[str],
+    role: str,
+    effort: str,
+    preferred_families: Sequence[str],
+) -> list[str]:
+    """Deterministically rank eligible models by family preference, effort tier, and version."""
+    eff = effort.strip().lower()
+    is_worker = role == "batch_worker" or eff == "low"
+    want_strongest = eff in {"xhigh", "max"} or role in {"debug_escalation", "goldfish"}
+    want_high = eff == "high"
+
+    def _score(mid: str) -> tuple[int, int, tuple[int, int], int]:
+        lower = mid.lower()
+        # 1. Effort / tier fit
+        if is_worker:
+            if "flash" in lower or "lite" in lower:
+                tier_score = 40
+            elif "-low" in lower or "-medium" in lower:
+                tier_score = 30
+            else:
+                tier_score = 10
+        elif want_strongest:
+            if "-xhigh" in lower or "-max" in lower:
+                tier_score = 40
+            elif "-high" in lower or "-pro" in lower:
+                tier_score = 30
+            elif "-medium" in lower:
+                tier_score = 20
+            else:
+                tier_score = 10
+        elif want_high:
+            if "-high" in lower:
+                tier_score = 40
+            elif "-xhigh" in lower or "-pro" in lower:
+                tier_score = 35
+            elif "-medium" in lower:
+                tier_score = 20
+            else:
+                tier_score = 10
+        else:  # medium / balanced
+            if "-medium" in lower:
+                tier_score = 40
+            elif "flash" in lower:
+                tier_score = 30
+            elif "-high" in lower:
+                tier_score = 20
+            else:
+                tier_score = 10
+
+        # 2. Family preference order from config
+        fam_score = 0
+        for idx, fam in enumerate(preferred_families):
+            if fam.lower() in lower:
+                fam_score = len(preferred_families) - idx
+                break
+
+        # 3. Version recency
+        ver = _extract_version_tuple(lower)
+
+        # Prefer higher tier fit -> preferred family -> newer version
+        # For explicit preferred_families ordering, weight family ahead of minor tier differences
+        return (fam_score, tier_score, ver, -len(lower))
+
+    return sorted(model_ids, key=_score, reverse=True)
+
+
+def resolve_stage_candidates(
+    role: str,
+    route: StageModelRoute,
+    live_models: Sequence[str],
+    policy: ModelPolicy,
+) -> tuple[list[str], str]:
+    """
+    Resolve ordered explicit model candidates and fallback effort for a pipeline role.
+    Returns (explicit_model_candidates, effort).
+    """
+    effort = route.effort.strip().lower() if route.effort else "medium"
+    requested = [m.strip() for m in route.models if m.strip()]
+    eligible_live = filter_models_by_policy(live_models, policy)
+    live_set = set(eligible_live)
+
+    explicit: list[str] = []
+    has_auto = False
+    for m in requested:
+        if m.lower() == "auto":
+            has_auto = True
+            continue
+        if is_model_allowed(m, policy):
+            if not live_set or m in live_set:
+                explicit.append(m)
+
+    if not explicit and not has_auto:
+        # User specified explicit models that were not in live_set; keep policy-allowed ones in order
+        explicit = [m for m in requested if is_model_allowed(m, policy)]
+
+    if has_auto and eligible_live:
+        ranked = _rank_models_for_role(eligible_live, role, effort, policy.preferred_families)
+        for m in ranked[:2]:
+            if m not in explicit:
+                explicit.append(m)
+
+    return explicit, effort
 
 
 def _format_mmss(seconds: float) -> str:
@@ -313,7 +462,11 @@ class StreamProgressRenderer:
             return "\n".join(self._plain_lines).strip()
 
 
-def fetch_live_models(*, prefer_google_models: bool = PREFER_GOOGLE_MODELS) -> str:
+def fetch_live_models(
+    *,
+    prefer_google_models: bool = PREFER_GOOGLE_MODELS,
+    policy: ModelPolicy | None = None,
+) -> str:
     """Query `agy models` for the account's currently available raw model IDs."""
     proc = subprocess.run(
         [_agy_bin(), "models"],
@@ -329,7 +482,11 @@ def fetch_live_models(*, prefer_google_models: bool = PREFER_GOOGLE_MODELS) -> s
         for ln in proc.stdout.splitlines()
         if "\t" in ln and not ln.strip().startswith("Fetching ")
     ]
-    if prefer_google_models:
+    if policy is not None:
+        filtered = filter_models_by_policy(ids, policy)
+        if filtered or policy.strict_google_models:
+            ids = filtered
+    elif prefer_google_models:
         google_ids = [m for m in ids if _is_google_model(m)]
         if google_ids:
             ids = google_ids
@@ -421,27 +578,69 @@ def run_agy_detailed(
     stream_json: bool = STREAM_JSON_ENABLED,
     prefer_google_models: bool = PREFER_GOOGLE_MODELS,
     extra_tool_dirs: list[Path] | None = None,
+    model_candidates: Sequence[str] | None = None,
+    model_policy: ModelPolicy | None = None,
 ) -> AgyRunResult:
-    """Execute agy in headless streaming mode with conflict-free args and tiered fallback."""
-    req_model = (model or "").strip() or None
+    """Execute agy in headless streaming mode with conflict-free args and policy-guarded fallback."""
     req_effort = (effort or "").strip().lower() or None
     req_effort = req_effort if req_effort in VALID_EFFORTS else None
+    strict_google = bool(model_policy.strict_google_models) if model_policy is not None else False
+    effective_prefer_google = (
+        model_policy.prefer_google_models if model_policy is not None else prefer_google_models
+    )
 
-    if prefer_google_models and req_model and req_model.lower() != "auto" and not _is_google_model(req_model):
-        print(
-            f"[!] [{step_name}] Non-Google model '{req_model}' intercepted by quota policy; falling back to auto.",
-            flush=True,
+    candidates: list[tuple[str | None, str | None]] = []
+
+    if model_candidates is not None:
+        for raw_m in model_candidates:
+            m = (raw_m or "").strip()
+            if not m or m.lower() == "auto":
+                continue
+            if model_policy is not None and not is_model_allowed(m, model_policy):
+                print(
+                    f"[!] [{step_name}] Model '{m}' blocked by model_policy; skipping.",
+                    flush=True,
+                )
+                continue
+            if model_policy is None and effective_prefer_google and not _is_google_model(m):
+                print(
+                    f"[!] [{step_name}] Non-Google model '{m}' intercepted by quota policy; skipping.",
+                    flush=True,
+                )
+                continue
+            if (m, None) not in candidates:
+                candidates.append((m, None))
+    else:
+        req_model = (model or "").strip() or None
+        if req_model and req_model.lower() != "auto":
+            if model_policy is not None and not is_model_allowed(req_model, model_policy):
+                print(
+                    f"[!] [{step_name}] Model '{req_model}' blocked by model_policy; falling back.",
+                    flush=True,
+                )
+                req_model = None
+            elif model_policy is None and effective_prefer_google and not _is_google_model(req_model):
+                print(
+                    f"[!] [{step_name}] Non-Google model '{req_model}' intercepted by quota policy; falling back to auto.",
+                    flush=True,
+                )
+                req_model = None
+        first_pair = resolve_model_and_effort(req_model, req_effort)
+        if first_pair[0] is not None or not strict_google:
+            candidates.append(first_pair)
+
+    if not strict_google:
+        if req_effort and (None, req_effort) not in candidates:
+            candidates.append((None, req_effort))
+        if (None, None) not in candidates:
+            candidates.append((None, None))
+    elif not candidates:
+        raise RuntimeError(
+            f"[{step_name}] No eligible models matched model_policy (strict_google_models=True). "
+            "Check `agy models` or adjust model_policy / model_routing in config.yaml."
         )
-        req_model = None
 
-    # Declarative fallback ladder: 1) explicit model (no effort) -> 2) auto + effort -> 3) plain auto
-    first = resolve_model_and_effort(req_model, req_effort)
-    candidates: list[tuple[str | None, str | None]] = [first]
-    if first[0] is not None:
-        candidates.append((None, req_effort))
-    if (None, None) not in candidates:
-        candidates.append((None, None))
-
+    first = candidates[0]
     header = (
         f"model={first[0]} (effort built-in)"
         if first[0]

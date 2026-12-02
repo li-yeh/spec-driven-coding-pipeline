@@ -122,3 +122,35 @@ def test_control_files_and_temp_dirs_constants() -> None:
         CONTROL_FILES
     )
     assert "_ai_tmp" in TEMP_DIRS
+
+
+def test_model_policy_and_routing_yaml_parsing(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        """
+model_policy:
+  prefer_google_models: true
+  strict_google_models: true
+  allow_patterns: ["gemini-*"]
+  deny_patterns: ["*carbon*"]
+  preferred_families: ["neon", "hydrogen"]
+model_routing:
+  plan: "gemini-4-neon-high"
+  implement: ["gemini-4-neon-high", "gemini-4-hydrogen-high"]
+  goldfish:
+    models: ["gemini-4-neon-xhigh"]
+    effort: "xhigh"
+""".strip(),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(cfg_file)
+    assert cfg.model_policy.strict_google_models is True
+    assert cfg.model_policy.deny_patterns == ("*carbon*",)
+    assert cfg.model_policy.preferred_families == ("neon", "hydrogen")
+    assert cfg.model_routing["plan"].models == ("gemini-4-neon-high",)
+    assert cfg.model_routing["implement"].models == ("gemini-4-neon-high", "gemini-4-hydrogen-high")
+    assert cfg.model_routing["goldfish"].models == ("gemini-4-neon-xhigh",)
+    assert cfg.model_routing["goldfish"].effort == "xhigh"
+    # Unspecified roles keep zero-config defaults
+    assert cfg.model_routing["debug"].models == ("auto",)

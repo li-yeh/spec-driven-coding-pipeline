@@ -39,3 +39,22 @@ archive_routes:
   SOFTWARE_BACKEND: "./archive/software"
   ALGORITHMS: "./archive/algorithms"
   GENERAL: "./archive/general"
+
+# ==============================================================================
+# Optional / Advanced Settings (zero-config defaults apply when omitted)
+# ==============================================================================
+# model_policy:
+#   prefer_google_models: true
+#   strict_google_models: false     # Set true to abort instead of falling back to `auto` if all candidates fail
+#   allow_patterns: ["gemini-*"]    # Glob whitelist for eligible models
+#   deny_patterns: []               # Glob blacklist (e.g. ["*carbon*", "*lite*"])
+#   preferred_families: ["pro", "neon", "hydrogen", "flash"]
+#
+# model_routing:
+#   plan:             { models: ["auto"], effort: "high" }
+#   audit_plan:       { models: ["auto"], effort: "medium" }
+#   implement:        { models: ["auto"], effort: "high" }
+#   batch_worker:     { models: ["auto"], effort: "medium" }
+#   debug:            { models: ["auto"], effort: "medium" }
+#   debug_escalation: { models: ["auto"], effort: "high" }
+#   goldfish:         { models: ["auto"], effort: "high" }
